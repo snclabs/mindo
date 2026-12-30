@@ -1,0 +1,481 @@
+"""Registered APIs as tools: one tool for each endpoint.
+
+The key of an API is added here, when a call is made. It is in nothing the LLM is told
+and nothing it can ask for, and it is not sent to any address but the registered one.
+"""
+
+import asyncio
+import base64
+import json
+import re
+import unicodedata
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit
+
+import httpx
+import yaml
+from jsonschema.validators import validator_for
+
+from mindo.config.model import Api, ApiAuth
+from mindo.llm.base import ToolSpec
+from mindo.redact import Redactor
+from mindo.tools.base import Tool
+from mindo.tools.policy import registered_class
+
+_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+_WITH_BODY = ("POST", "PUT", "PATCH")
+_REDIRECTS = (301, 302, 303, 307, 308)
+_VARIABLE = re.compile(r"\{([^{}/]+)\}")
+_CHARSET = re.compile(r"charset\s*=\s*\"?([\w.:-]+)", re.IGNORECASE)
+_PORTS = {"http": 80, "https": 443}
+_CONNECT_SECONDS = 10.0
+_SECONDS = 60.0
+_MOST_BYTES = 16 * 1024 * 1024
+_MOST_REDIRECTS = 5
+_MOST_FILE_BYTES = 5 * 1024 * 1024
+_DEEPEST_REFERENCE = 30
+_MOST_RULES = 20_000
+_ANY_TEXT = {"type": ["string", "integer"]}
+_BOUNDS = (("exclusiveMinimum", "minimum"), ("exclusiveMaximum", "maximum"))
+
+
+class ApiSetupError(Exception):
+    """An API cannot be offered as tools as it is registered; says what is wrong."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+class _TooLong(Exception):
+    """The API sent more than an answer can reasonably be."""
+
+
+@dataclass(frozen=True)
+class _Endpoint:
+    method: str
+    path: str
+    description: str
+    parameters: Mapping[str, Any]
+
+    @property
+    def key(self) -> str:
+        """The endpoint as the operator writes it to give it a class."""
+        return f"{self.method} {self.path}"
+
+
+def _parameters(
+    path: Mapping[str, Any], query: Mapping[str, Any], body: Any, body_required: bool
+) -> dict[str, Any]:
+    """The arguments of an endpoint's tool: what goes in its path, its query and its body."""
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    if path:
+        properties["path"] = {
+            "type": "object",
+            "properties": dict(path),
+            "required": list(path),
+            "additionalProperties": False,
+        }
+        required.append("path")
+    properties["query"] = dict(query)
+    if body is not None:
+        properties["body"] = body
+        if body_required:
+            required.append("body")
+    rules: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        rules["required"] = required
+    rules["additionalProperties"] = False
+    return rules
+
+
+def _listed(api: Api) -> list[_Endpoint]:
+    """The endpoints written in the configuration."""
+    return [
+        _Endpoint(
+            entry.method,
+            entry.path,
+            entry.description or f"{entry.method} {entry.path}",
+            _parameters(
+                {name: _ANY_TEXT for name in _VARIABLE.findall(entry.path)},
+                {"type": "object"},
+                {} if entry.method in _WITH_BODY else None,
+                False,
+            ),
+        )
+        for entry in api.endpoints or ()
+    ]
+
+
+def _resolved(
+    schema: Any, document: Any, left: list[int], depth: int = 0, inside: tuple[str, ...] = ()
+) -> Any:
+    """The schema with what it points to written in its place.
+
+    A tool's rules have to stand on their own. A pointer out of the file, or to a schema
+    that holds itself, becomes a schema that accepts anything. So does what is left once
+    the rules have grown past a limit: pointers that each lead to several more multiply.
+    """
+    left[0] -= 1
+    if left[0] < 0:
+        return {}
+    if isinstance(schema, list):
+        return [_resolved(item, document, left, depth + 1, inside) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    pointer = schema.get("$ref")
+    if not isinstance(pointer, str):
+        return {
+            key: _resolved(value, document, left, depth + 1, inside)
+            for key, value in schema.items()
+        }
+    if not pointer.startswith("#/") or pointer in inside or depth > _DEEPEST_REFERENCE:
+        return {}
+    target = document
+    for step in pointer[2:].split("/"):
+        step = step.replace("~1", "/").replace("~0", "~")
+        target = target.get(step) if isinstance(target, dict) else None
+    if target is None:
+        return {}
+    return _resolved(target, document, left, depth + 1, (*inside, pointer))
+
+
+def _as_json_schema(rules: Any) -> Any:
+    """Rules written for OpenAPI 3.0, in the words of JSON Schema."""
+    if isinstance(rules, list):
+        return [_as_json_schema(item) for item in rules]
+    if not isinstance(rules, dict):
+        return rules
+    written = {key: _as_json_schema(value) for key, value in rules.items()}
+    for exclusive, bound in _BOUNDS:
+        # 3.0 says "exclusive: true" beside the bound; JSON Schema gives the bound itself.
+        if isinstance(written.get(exclusive), bool):
+            if written.pop(exclusive) and isinstance(written.get(bound), int | float):
+                written[exclusive] = written.pop(bound)
+    if written.pop("nullable", None) is True and isinstance(written.get("type"), str):
+        written["type"] = [written["type"], "null"]
+    return written
+
+
+def _rules(schema: Any, document: Any) -> Any:
+    """Rules of an OpenAPI file as a tool can carry them; anything goes where they cannot
+    be applied (the API checks what it is sent in any case)."""
+    rules = _as_json_schema(_resolved(schema, document, [_MOST_RULES]))
+    if not isinstance(rules, dict):
+        return {}
+    try:
+        validator_for(rules).check_schema(rules)
+    except Exception:
+        return {}
+    return rules
+
+
+def _operation(
+    method: str, path: str, shared: Any, operation: dict[str, Any], document: Any
+) -> _Endpoint:
+    in_path: dict[str, Any] = {name: _ANY_TEXT for name in _VARIABLE.findall(path)}
+    in_query: dict[str, Any] = {}
+    needed: list[str] = []
+    own = operation.get("parameters")
+    declared = [
+        *(shared if isinstance(shared, list) else []),
+        *(own if isinstance(own, list) else []),
+    ]
+    for parameter in declared:
+        parameter = _resolved(parameter, document, [_MOST_RULES])
+        if not isinstance(parameter, dict) or not isinstance(parameter.get("name"), str):
+            continue
+        rules = _rules(parameter.get("schema"), document)
+        if parameter.get("in") == "path" and parameter["name"] in in_path:
+            in_path[parameter["name"]] = rules or _ANY_TEXT
+        elif parameter.get("in") == "query":
+            in_query[parameter["name"]] = rules
+            if parameter.get("required") is True:
+                needed.append(parameter["name"])
+    query: dict[str, Any] = {"type": "object"}
+    if in_query:
+        query["properties"] = in_query
+    if needed:
+        query["required"] = needed
+    asked = _resolved(operation.get("requestBody"), document, [_MOST_RULES])
+    content = asked.get("content") if isinstance(asked, dict) else None
+    as_json = content.get("application/json") if isinstance(content, dict) else None
+    body = None
+    if method in _WITH_BODY:
+        body = _rules(as_json.get("schema"), document) if isinstance(as_json, dict) else {}
+    told = operation.get("summary") or operation.get("description") or operation.get("operationId")
+    return _Endpoint(
+        method,
+        path,
+        told if isinstance(told, str) and told else f"{method} {path}",
+        _parameters(
+            in_path, query, body, isinstance(asked, dict) and asked.get("required") is True
+        ),
+    )
+
+
+def _described(api: Api, base_dir: Path | None) -> list[_Endpoint]:
+    """The endpoints described in the API's OpenAPI file."""
+    where = (base_dir or Path.cwd()) / (api.openapi or "")
+    place = f"apis[{api.name}]: the openapi file {api.openapi}"
+    try:
+        with where.open("rb") as file:
+            raw = file.read(_MOST_FILE_BYTES + 1)
+        if len(raw) > _MOST_FILE_BYTES:
+            raise ApiSetupError([f"{place} is larger than {_MOST_FILE_BYTES // 2**20} MB"])
+        document = yaml.safe_load(raw)
+        paths = document.get("paths") if isinstance(document, dict) else None
+        endpoints = [
+            _operation(method, path, item.get("parameters"), item[method.lower()], document)
+            for path, item in (paths.items() if isinstance(paths, dict) else ())
+            if isinstance(path, str) and isinstance(item, dict)
+            for method in _METHODS
+            if isinstance(item.get(method.lower()), dict)
+        ]
+    except ApiSetupError:
+        raise
+    except Exception as error:
+        # Whatever the file holds, the answer is that it cannot be used, and why not more.
+        raise ApiSetupError([f"{place} cannot be read ({type(error).__name__})"]) from None
+    if not endpoints:
+        raise ApiSetupError([f"{place} describes no endpoint that can be used"])
+    return endpoints
+
+
+def _key_headers(auth: ApiAuth) -> dict[str, str]:
+    """The headers that carry the key of the API."""
+    if auth.type == "bearer" and auth.token is not None:
+        return {"Authorization": f"Bearer {auth.token.reveal().strip()}"}
+    if auth.type == "header" and auth.header and auth.value is not None:
+        return {auth.header: auth.value.reveal().strip()}
+    if auth.type == "basic" and auth.password is not None:
+        pair = f"{auth.username or ''}:{auth.password.reveal()}".encode()
+        return {"Authorization": "Basic " + base64.b64encode(pair).decode("ascii")}
+    return {}
+
+
+def _one_part(value: Any) -> str | None:
+    """The value written as one part of a path; None when it cannot be one.
+
+    A value with "/" or a backslash is refused, not escaped: a server that undoes the
+    escape before it looks for the endpoint would take the call to another endpoint, one
+    that may be registered as forbidden. So is one that a server could read as "." or
+    "..", and one with characters that end a line.
+    """
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        return None
+    text = str(value)
+    unfit = any(char in "/\\" or unicodedata.category(char) in ("Cc", "Cs") for char in text)
+    if unfit or text.split(";")[0] in ("", ".", ".."):
+        return None
+    return quote(text, safe="")
+
+
+def _pairs(query: Any) -> list[tuple[str, str]]:
+    """The query as names and values; a list gives its name several times."""
+    pairs: list[tuple[str, str]] = []
+    for name, value in query.items() if isinstance(query, Mapping) else ():
+        for item in value if isinstance(value, list) else [value]:
+            if item is None:
+                continue
+            if isinstance(item, bool):
+                item = "true" if item else "false"
+            pairs.append((str(name), item if isinstance(item, str) else json.dumps(item)))
+    return pairs
+
+
+def _answer(status: int, headers: httpx.Headers, raw: bytes) -> dict[str, Any]:
+    """What the API answered. It is not shortened here: see Registry.call."""
+    if not raw:
+        return {"status": status, "body": ""}
+    kind = headers.get("content-type", "")
+    named = _CHARSET.search(kind)
+    for charset in ([named.group(1)] if named else []) + ["utf-8"]:
+        try:
+            text = raw.decode(charset)
+        except LookupError, ValueError:
+            continue
+        try:
+            return {"status": status, "body": json.loads(text)}
+        except ValueError, RecursionError:
+            return {"status": status, "body": text}
+    said = kind.split(";")[0].strip() or "an unknown kind"
+    return {"status": status, "body": f"({len(raw)} bytes of {said})"}
+
+
+class _Caller:
+    """Makes the calls of one API."""
+
+    def __init__(self, api: Api, transport: httpx.AsyncBaseTransport | None) -> None:
+        base = urlsplit(api.base_url)
+        self._base = httpx.URL(api.base_url)
+        self._origin = (
+            base.scheme,
+            (base.hostname or "").lower(),
+            base.port or _PORTS[base.scheme],
+        )
+        self._prefix = base.path.rstrip("/")
+        self._key = _key_headers(api.auth)
+        # What carries the key is hidden in whatever comes back, also where the redactor
+        # of the registry would not know it: a short password inside a Basic header.
+        carried = [part for value in self._key.values() for part in (value, *value.split())]
+        if api.auth.password is not None:
+            carried.append(api.auth.password.reveal())
+        self._own = Redactor(carried)
+        self._http = httpx.AsyncClient(
+            transport=transport, timeout=httpx.Timeout(_SECONDS, connect=_CONNECT_SECONDS)
+        )
+
+    def _registered(self, url: httpx.URL) -> bool:
+        """Whether the address is the registered one, down to its path."""
+        port = url.port or _PORTS.get(url.scheme, 0)
+        if (url.scheme, url.host.lower(), port) != self._origin:
+            return False
+        if not self._prefix:
+            return True
+        # The path as a lenient server may read it: escapes undone, a backslash for a
+        # slash, and what follows ";" in a part left out. Read so, it must not climb out.
+        raw = url.raw_path.split(b"?")[0].decode("ascii", "replace")
+        path = unquote(unquote(raw)).replace("\\", "/")
+        if any(part.split(";")[0] in (".", "..") for part in path.split("/")):
+            return False
+        prefix = unquote(self._prefix)
+        return path == prefix or path.startswith(prefix + "/")
+
+    async def _exchange(self, request: httpx.Request) -> tuple[int, httpx.Headers, bytes]:
+        response = await self._http.send(request, stream=True)
+        try:
+            received: list[bytes] = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > _MOST_BYTES:
+                    raise _TooLong
+                received.append(chunk)
+            return response.status_code, response.headers, b"".join(received)
+        finally:
+            await response.aclose()
+
+    async def _follow(self, method: str, url: httpx.URL, content: bytes | None) -> dict[str, Any]:
+        inside = True
+        for _ in range(_MOST_REDIRECTS + 1):
+            # Once a redirect has led out of the registered address, the key stays off:
+            # whoever is out there could send the call back in to a path of their choosing.
+            inside = inside and self._registered(url)
+            headers = dict(self._key) if inside else {}
+            if content is not None:
+                headers["Content-Type"] = "application/json"
+            # Built here and not by the client, which would add the cookies it has kept:
+            # a cookie from one answer is not carried to another call or another address.
+            request = httpx.Request(method, url, headers=headers, content=content)
+            status, answered, raw = await self._exchange(request)
+            location = answered.get("location")
+            if status not in _REDIRECTS or not location:
+                return _answer(status, answered, raw)
+            url = url.join(location)
+            if url.scheme not in _PORTS or not url.host:
+                # A file, or anything else that is not a web address, is not gone to.
+                return {"error": "redirects", "detail": "redirected to what is not a web address"}
+            # As a browser does: after "see other", and after a POST that was moved, look.
+            if status == 303 or (status in (301, 302) and method == "POST"):
+                method, content = ("HEAD" if method == "HEAD" else "GET"), None
+        return {"error": "redirects", "detail": f"redirected more than {_MOST_REDIRECTS} times"}
+
+    async def call(self, endpoint: _Endpoint, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Call the endpoint. Whatever comes of it is given back, not raised."""
+        given = arguments.get("path")
+        parts: dict[str, str] = {}
+        for name in _VARIABLE.findall(endpoint.path):
+            part = _one_part(given.get(name) if isinstance(given, Mapping) else None)
+            if part is None:
+                return {
+                    "error": "arguments",
+                    "detail": f"path.{name} must be text or a whole number that is one part"
+                    ' of a path: not empty, not "." or "..", and without "/" or a backslash',
+                }
+            parts[name] = part
+        try:
+            path = self._prefix + _VARIABLE.sub(lambda found: parts[found.group(1)], endpoint.path)
+            url = self._base.copy_with(raw_path=path.encode("ascii"))
+            pairs = _pairs(arguments.get("query"))
+            if pairs:
+                url = url.copy_merge_params(tuple(pairs))
+            content = None
+            if endpoint.method in _WITH_BODY and "body" in arguments:
+                body = json.dumps(arguments["body"], separators=(",", ":"), ensure_ascii=False)
+                content = body.encode("utf-8", "surrogatepass")
+        except Exception as error:
+            detail = f"the call cannot be put together ({type(error).__name__})"
+            return {"error": "arguments", "detail": detail}
+        changes = endpoint.method not in ("GET", "HEAD")
+        unsure = " The call may have been carried out all the same." if changes else ""
+        result: dict[str, Any]
+        try:
+            async with asyncio.timeout(_SECONDS):
+                result = await self._follow(endpoint.method, url, content)
+        except (TimeoutError, httpx.TimeoutException) as error:
+            result = {"error": "timeout", "detail": f"{type(error).__name__}: {error}."}
+        except _TooLong:
+            result = {"error": "too_long", "detail": "the answer is longer than can be read."}
+        except Exception as error:
+            result = {"error": "network", "detail": f"{type(error).__name__}: {error}."}
+        if "error" in result:
+            result["detail"] += unsure
+        hidden: dict[str, Any] = self._own.data(result)
+        return hidden
+
+
+def api_tools(
+    api: Api,
+    *,
+    base_dir: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[Tool]:
+    """The tools of one registered API: "api.<name>.<METHOD> <path>" for each endpoint.
+
+    base_dir is where the path of its OpenAPI file starts from. Raises ApiSetupError when
+    the API cannot be offered as it is registered.
+    """
+    endpoints = _described(api, base_dir) if api.openapi is not None else _listed(api)
+    keys = [endpoint.key for endpoint in endpoints]
+    problems = [
+        f'apis[{api.name}]: "{key}" is there more than once'
+        for key in set(keys)
+        if keys.count(key) > 1
+    ]
+    problems += [
+        f'apis[{api.name}]: the path of "{endpoint.key}" does not start with "/"'
+        for endpoint in endpoints
+        if not endpoint.path.startswith("/")
+    ]
+    # A class written for an endpoint that is not there would leave the endpoint that was
+    # meant with the class of the whole API.
+    problems += [
+        f'apis[{api.name}].operations: "{key}" is not an endpoint of this API'
+        for key in api.operations
+        if key not in keys
+    ]
+    if problems:
+        raise ApiSetupError(sorted(problems))
+    try:
+        caller = _Caller(api, transport)
+    except Exception as error:
+        # An address with a port that is no number, a proxy setting that cannot be used.
+        problem = f"apis[{api.name}]: calls cannot be set up ({type(error).__name__})"
+        raise ApiSetupError([problem]) from None
+    tools = []
+    for endpoint in endpoints:
+        action_class, reversible = registered_class(api.default_class, api.operations, endpoint.key)
+
+        async def run(
+            arguments: Mapping[str, Any], context: Any, endpoint: _Endpoint = endpoint
+        ) -> Any:
+            return await caller.call(endpoint, arguments)
+
+        spec = ToolSpec(f"api.{api.name}.{endpoint.key}", endpoint.description, endpoint.parameters)
+        tools.append(Tool(spec, action_class, run, reversible))
+    return tools

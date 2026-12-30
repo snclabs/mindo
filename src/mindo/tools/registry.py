@@ -14,6 +14,20 @@ _FORBIDDEN = "This action is forbidden here. It is not done, with or without app
 _NEEDS_APPROVAL = "This action needs the approval of an approver before it is done."
 _NOT_SHOWN = "(the tool ran; what it gave back cannot be shown)"
 _LONGEST_NAME = 80
+_LONGEST_RESULT = 20_000
+
+
+def _cut(shown: str) -> str:
+    """The text, shortened if it is too long for the LLM.
+
+    A result is shortened here and nowhere else, after the secrets in it are hidden. A
+    tool that cut its own result could cut through a secret, and half a secret is not
+    recognised any more.
+    """
+    if len(shown) <= _LONGEST_RESULT:
+        return shown
+    cut = f"(cut: the first {_LONGEST_RESULT} of {len(shown)} characters)"
+    return f"{shown[:_LONGEST_RESULT]}\n{cut}"
 
 
 def _text(result: Any) -> str:
@@ -53,7 +67,7 @@ class Registry:
 
     def _failure(self, error: BaseException) -> str:
         try:
-            return self._redactor.text(f"{type(error).__name__}: {error}")
+            return _cut(self._redactor.text(f"{type(error).__name__}: {error}"))
         except Exception:
             return type(error).__name__  # an error that cannot even be printed
 
@@ -109,7 +123,7 @@ class Registry:
         except Exception as error:
             return Outcome("failed", self._failure(error))
         try:
-            shown = self._redactor.text(_text(self._redactor.data(result)))
+            shown = _cut(self._redactor.text(_text(self._redactor.data(result))))
         except Exception:
             # The tool has done its work. Calling that a failure would have it done again.
             shown = _NOT_SHOWN
