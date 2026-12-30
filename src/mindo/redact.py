@@ -1,11 +1,13 @@
 """Hiding registered secrets in text and data before they leave the process.
 
 A secret is hidden where it stands as it is, and where one of these wrote it: percent-
-encoding, the backslash escapes of JSON and repr, XML and HTML entities, or base64 of any
-text that holds it. So is a secret that JSON or percent-encoding wrote twice.
+encoding (once, or twice over), the backslash escapes of JSON and repr, XML and HTML
+entities, or base64 of any text that holds it. A secret that JSON wrote twice is hidden
+when the first writer was one of the common ones.
 
 It is not hidden once it has been changed in another way: hashed, compressed, written in
-hexadecimal, cut over several texts, or wrapped over lines inside base64.
+hexadecimal, cut over several texts, or wrapped over lines inside base64. Letters, digits
+and "-._" are looked for as they are, never in an escaped form.
 """
 
 import base64
@@ -14,7 +16,7 @@ import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 MASK = "***"
 # A part of a secret (the password in an address, one line of a key, its base64 form) is
@@ -22,16 +24,27 @@ MASK = "***"
 _SHORTEST_PART = 8
 _DEEPEST = 100
 _TOO_DEEP = "(nested too deeply to show)"
+_UNSHOWN = "(a value that cannot be shown)"
 # None of the encodings changes these characters, so they are looked for as they are.
 _PLAIN = frozenset(string.ascii_letters + string.digits + "-._")
 _PLAIN_RUN = re.compile(r"[A-Za-z0-9._-]+")
 _SHORT_ESCAPES = {"\b": "b", "\t": "t", "\n": "n", "\f": "f", "\r": "r"}
 _ENTITIES = {"&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos"}
+# What some JSON writers escape besides the quote and the backslash.
+_MARKUP = {
+    "<": "\\u003c",
+    ">": "\\u003e",
+    "&": "\\u0026",
+    chr(0x2028): "\\u2028",
+    chr(0x2029): "\\u2029",
+}
+_ARMOR = "-----"
 _URL_SAFE = str.maketrans("+/", "-_")
 # One base64 character, and the padding, however they are written.
-_PACKED = r"(?:%2[BbFf]|\\/|[A-Za-z0-9+/_-])"
+_PACKED = r"(?:%(?:25)?2[BbFf]|\\/|[A-Za-z0-9+/_-])"
+_PACKED_WIDEST = 5
 _PACKED_BEFORE = re.compile(_PACKED + r"\Z")
-_PACKED_AFTER = re.compile(_PACKED + r"?(?:=|%3[Dd]){0,2}")
+_PACKED_AFTER = re.compile(_PACKED + r"?(?:=|%(?:25)?3[Dd]){0,2}")
 
 _Spell = Callable[[str], str]
 
@@ -54,19 +67,24 @@ def _each_byte(char: str, mark: str) -> str:
     return "".join(f"{mark}{_hex(format(byte, '02x'))}" for byte in _as_bytes(char))
 
 
+def _percent(char: str) -> str:
+    """The character percent-encoded, with the percent sign perhaps encoded once more."""
+    return _each_byte(char, "%(?:25)?")
+
+
 # Each of the three functions below gives the pattern for one character of a secret under
-# one encoding. Within an encoding the character that starts an escape is itself always
-# escaped, so the ways to write a character differ within their first few characters:
-# a pattern never tries long readings against each other, whatever the text or the secret.
+# one encoding. The ways to write a character differ within their first few characters,
+# so a pattern never tries long readings against each other, whatever the text or the
+# secret.
 def _in_percent_encoding(char: str) -> str:
-    if char == "%":
-        return "%25"
-    if char == "\\":
-        return _each_byte(char, "%")
     if char == " ":
-        return rf"(?: |\+|{_each_byte(char, '%')})"
+        # A form writes a space as a plus sign, which a second encoder writes as %2B.
+        return rf"(?: |\+|{_percent(' ')}|{_percent('+')})"
+    if char in "%\\":
+        # An encoder that keeps what looks encoded already leaves these as they are.
+        return rf"(?:{_percent(char)}|{re.escape(char)})"
     # The backslash is for JSON that escapes the slashes of an address.
-    return rf"(?:\\?{re.escape(char)}|{_each_byte(char, '%')})"
+    return rf"(?:\\?{re.escape(char)}|{_percent(char)})"
 
 
 def _in_backslash_escapes(char: str) -> str:
@@ -142,27 +160,44 @@ class _Needle:
 
 
 def _address_parts(value: str) -> Iterator[str]:
-    """The password in a web or database address, and what follows the host."""
+    """The secret part of a web or database address.
+
+    That is its password. An address without one is a secret for the name before its
+    host or for what follows the host, as the address of a webhook is.
+    """
     try:
         address = urlsplit(value)
-        password = address.password
+        name, password = address.username, address.password
     except ValueError:
         return
     host_at = value.find("//") + 2
     if not address.netloc or not value.startswith(address.netloc, host_at):
         return
-    if password:
-        yield password
-        yield unquote(password, errors="surrogateescape")
-    yield value[host_at + len(address.netloc) :]
+    after_host = value[host_at + len(address.netloc) :]
+    for part in [password] if password else [name or "", after_host]:
+        yield part
+        yield unquote(part, errors="surrogateescape")
 
 
 def _parts(secret: str) -> set[str]:
     """The secret, and the parts of it that are secrets on their own."""
     whole = secret.strip()
-    inside = {line.strip() for line in secret.splitlines()}
+    lines = {line.strip() for line in secret.splitlines()}
+    # The first and the last line of a key file are the same in every key file.
+    inside = {line for line in lines if not (line.startswith(_ARMOR) and line.endswith(_ARMOR))}
     inside.update(_address_parts(whole))
     return {secret, whole} | {part for part in inside if len(part) >= _SHORTEST_PART}
+
+
+def _json_forms(part: str) -> set[str]:
+    """The part as the common JSON writers write it."""
+    forms = set()
+    for ascii_only in (True, False):
+        written = json.dumps(part, ensure_ascii=ascii_only)[1:-1]
+        for form in (written, written.replace("/", "\\/")):
+            forms.add(form)
+            forms.add("".join(_MARKUP.get(char, char) for char in form))
+    return forms
 
 
 def _base64_cores(part: str) -> Iterator[str]:
@@ -183,16 +218,15 @@ def _forms(secret: str) -> Iterator[tuple[str, bool, tuple[_Spell, ...]]]:
     the encodings it may be written in."""
     for part in _parts(secret):
         yield part, False, _EVERY_ENCODING
-        # Encoded once here and once more by the pattern: a secret encoded twice.
-        yield json.dumps(part)[1:-1], False, (_in_backslash_escapes,)
-        yield json.dumps(part, ensure_ascii=False)[1:-1], False, (_in_backslash_escapes,)
-        yield quote(_as_bytes(part), safe=""), False, (_in_percent_encoding,)
+        # Written in JSON once here and once more by the pattern: JSON inside JSON.
+        for form in _json_forms(part):
+            yield form, False, (_in_backslash_escapes,)
         for core in _base64_cores(part):
             yield core, True, (_in_percent_encoding, _in_backslash_escapes)
 
 
 def _widened(text: str, start: int, end: int) -> tuple[int, int]:
-    before = _PACKED_BEFORE.search(text, max(0, start - 3), start)
+    before = _PACKED_BEFORE.search(text, max(0, start - _PACKED_WIDEST), start)
     after = _PACKED_AFTER.match(text, end)
     return (before.start() if before else start, after.end() if after else end)
 
@@ -264,9 +298,12 @@ class Redactor:
                 self._data(key, depth + 1): self._data(item, depth + 1)
                 for key, item in value.items()
             }
-        if isinstance(value, list | tuple | set | frozenset):
-            kind = type(value) if type(value) in (list, tuple, set, frozenset) else list
-            return kind(self._data(item, depth + 1) for item in value)
-        shown = str(value)
+        for kind in (list, tuple, set, frozenset):
+            if isinstance(value, kind):
+                return kind(self._data(item, depth + 1) for item in value)
+        try:
+            shown = str(value)
+        except Exception:
+            return _UNSHOWN  # a number too long to print, or an object that fails to
         hidden = self.text(shown)
         return value if hidden == shown else hidden

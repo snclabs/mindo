@@ -18,3 +18,9 @@ def test_ac_009_5() -> None:
 @pytest.mark.ac("AC-009-6")
 def test_ac_009_6() -> None:
     pytest.fail("not built yet")
+
+
+# The journal is one of the places a secret must not reach (mindo.redact, F-002).
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_journal_is_written_with_secrets_masked() -> None:
+    pytest.fail("not built yet")

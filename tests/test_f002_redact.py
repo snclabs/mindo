@@ -10,12 +10,16 @@ import random
 import re
 import stat
 import string
+import subprocess
 import sys
 import threading
 import time
+import traceback
 import warnings
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, quote_plus
 from xml.sax.saxutils import escape, quoteattr
 
@@ -94,6 +98,29 @@ def test_ac_014_1_data_nested_without_end_is_cut_not_shown() -> None:
     assert FIRST not in str(shown)
 
 
+class Pair(NamedTuple):
+    name: str
+    value: str
+
+
+class Unprintable:
+    def __str__(self) -> str:
+        raise RuntimeError(f"cannot print {FIRST}")
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_data_of_unusual_kinds_is_masked_without_failing() -> None:
+    redactor = Redactor([FIRST])
+    pair = Pair("key", FIRST)
+
+    assert redactor.data({pair: {pair}}) == {("key", "***"): {("key", "***")}}
+    assert redactor.data(frozenset({FIRST})) == frozenset({"***"})
+    assert redactor.data(bytearray(FIRST.encode())) == bytearray(b"***")
+    shown = redactor.data([Unprintable(), 10**5000, 7])
+    assert [type(item) for item in shown] == [str, str, int]
+    assert FIRST not in "".join(shown[:2])
+
+
 OVERLAPS = [
     ("one starts the other", ["abcdefgh", "abcdefghijkl"], "see abcdefghijkl end", "see *** end"),
     ("one runs into the other", ["xxabcd", "abcdefgh"], "see xxabcdefgh end", "see *** end"),
@@ -124,17 +151,55 @@ def test_ac_014_1_parts_of_an_address_are_secrets_too() -> None:
     assert redactor.text("password db-pass%40word-1 refused") == "password *** refused"
     assert redactor.text("password db-pass@word-1 refused") == "password *** refused"
     assert redactor.text("POST /services/T000/B000/Zq9Kx7Lm2Pw4 HTTP/1.1") == "POST *** HTTP/1.1"
-    assert redactor.text("GET /mindo?sslmode=require") == "GET ***"
     # The host is named like the scheme: what follows the host is still found.
     assert Redactor(["db://db/Zq9Kx7Lm2Pw4"]).text("GET /Zq9Kx7Lm2Pw4 failed") == "GET *** failed"
+    # A key that stands where a user name does.
+    keyed = Redactor(["https://Zq9Kx7Lm2Pw4@errors.example.com/42"])
+    assert keyed.text("key Zq9Kx7Lm2Pw4 refused") == "key *** refused"
 
 
 @pytest.mark.ac("AC-014-1")
-def test_ac_014_1_short_part_of_an_address_is_not_masked_everywhere() -> None:
-    address = "postgresql://mindo:mindo@db/mindo"
-    redactor = Redactor([address])
+def test_ac_014_1_ordinary_parts_of_a_secret_stay_readable() -> None:
+    short = "postgresql://mindo:mindo@db/mindo"
+    assert Redactor([short]).text(f"user mindo on {short}") == "user mindo on ***"
 
-    assert redactor.text(f"user mindo on {address}") == "user mindo on ***"
+    # With a password in it, the user name and what follows the host are not secrets.
+    database = "postgresql://mindo_service:Zq9Kx7Lm2Pw4@db:5432/postgres?sslmode=require"
+    ordinary = (
+        "docker.io/library/postgres:16 keeps /var/lib/postgresql/data for mindo_service,"
+        " see /postgres?sslmode=require"
+    )
+    assert Redactor([database]).text(ordinary) == ordinary
+
+    # The first and last line of a key file are the same in every key file.
+    assert Redactor([PEM]).text("-----BEGIN PRIVATE KEY-----") == "-----BEGIN PRIVATE KEY-----"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_part_is_masked_on_its_own_from_eight_characters() -> None:
+    eight = Redactor(["postgresql://mindo:exactly8@db/mindo"])
+    seven = Redactor(["postgresql://mindo:seven77@db/mindo"])
+
+    assert eight.text("password exactly8 refused") == "password *** refused"
+    assert seven.text("password seven77 refused") == "password seven77 refused"
+
+    with_eight = "Basic " + base64.b64encode(b"u:exactly8").decode()
+    with_seven = "Basic " + base64.b64encode(b"u:seven77").decode()
+    assert Redactor(["exactly8"]).text(with_eight) == "Basic dT***"
+    assert Redactor(["seven77"]).text(with_seven) == with_seven
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_secret_with_space_around_it_is_masked_without_the_space() -> None:
+    assert Redactor(["  padded-value-1 \n"]).text("x padded-value-1 y") == "x *** y"
+    assert Redactor([" abc\n"]).text("xabcy") == "x***y"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_encoded_secret_that_runs_into_itself_leaves_no_remainder() -> None:
+    assert Redactor(["a@a@"]).text("see a%40a%40a%40 end") == "see *** end"
+    assert Redactor(['a"a"']).text('see a\\"a\\"a\\" end') == "see *** end"
+    assert Redactor(["a&a&"]).text("see a&amp;a&amp;a&amp; end") == "see *** end"
 
 
 def packed(data: bytes, style: str) -> str:
@@ -173,6 +238,11 @@ def markup_escaped(text: str) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+def numbered(text: str, reference: str) -> str:
+    kept = string.ascii_letters + string.digits + "-._"
+    return "".join(char if char in kept else reference.format(ord(char)) for char in text)
+
+
 ENCODERS: dict[str, Callable[[str], str]] = {
     "as it is": lambda text: text,
     "percent, nothing safe": lambda text: quote(text, safe=""),
@@ -195,10 +265,28 @@ ENCODERS: dict[str, Callable[[str], str]] = {
     "xml, numbered": lambda text: escape(text).encode("ascii", "xmlcharrefreplace").decode(),
     "base64": lambda text: base64.b64encode(text.encode()).decode(),
     "base64, url-safe": lambda text: base64.urlsafe_b64encode(text.encode()).decode(),
+    "xml, numbered in hexadecimal": lambda text: numbered(text, "&#X{:06X};"),
+    "xml, numbered with zeros": lambda text: numbered(text, "&#{:07};"),
     "json of json": lambda text: json.dumps(json.dumps(text)[1:-1])[1:-1],
+    "json of json, other scripts kept": lambda text: json.dumps(
+        json.dumps(text, ensure_ascii=False)[1:-1]
+    )[1:-1],
+    "json of json, slashes escaped inside": lambda text: json.dumps(
+        json.dumps(text)[1:-1].replace("/", "\\/")
+    )[1:-1],
+    "json of json, markup escaped inside": lambda text: json.dumps(
+        markup_escaped(json.dumps(text, ensure_ascii=False)[1:-1]), ensure_ascii=False
+    )[1:-1],
     "percent of percent": lambda text: quote(quote(text, safe=""), safe=""),
+    "percent of percent, slash safe": lambda text: quote(quote(text)),
+    "percent of percent, lower case": lambda text: quote(lower_hex(quote(text, safe="")), safe=""),
+    "percent of a form": lambda text: quote(quote_plus(text), safe=""),
+    "percent, percent sign kept": lambda text: quote(text, safe="%"),
     "json of percent": lambda text: json.dumps(quote(text))[1:-1].replace("/", "\\/"),
     "percent of base64": lambda text: quote(base64.b64encode(text.encode()).decode(), safe=""),
+    "percent of percent of base64": lambda text: quote(
+        quote(base64.b64encode(text.encode()).decode(), safe=""), safe=""
+    ),
 }
 
 
@@ -364,16 +452,28 @@ def test_ac_014_1_broken_log_call_does_not_show_its_arguments(
 @pytest.fixture
 def logging_state() -> Iterator[None]:
     root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
+    handlers, level, last_resort = root.handlers[:], root.level, logging.lastResort
     hooks = sys.excepthook, threading.excepthook, sys.unraisablehook
+    streams = sys.stdout, sys.stderr
     yield
     for handler in root.handlers[:]:
         root.removeHandler(handler)
     for handler in handlers:
         root.addHandler(handler)
     root.setLevel(level)
+    logging.lastResort = last_resort
     sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
+    sys.stdout, sys.stderr = streams
     logging.captureWarnings(False)
+
+
+@pytest.fixture
+def far_from_utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "Asia/Seoul")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 def fail_with(text: str) -> None:
@@ -400,22 +500,94 @@ def test_ac_014_1_every_log_line_warning_and_uncaught_error_is_masked(
         fail_with(f"refused {FIRST}")
     except RuntimeError:
         sys.excepthook(*sys.exc_info())
-    thread = threading.Thread(target=fail_with, args=(f"thread saw {FIRST}",))
-    thread.start()
-    thread.join()
+    for target, said in [(fail_with, f"thread saw {FIRST}"), (sys.exit, f"thread left {FIRST}")]:
+        thread = threading.Thread(target=target, args=(said,))
+        thread.start()
+        thread.join()
     Loud()
 
     shown = out.getvalue()
     assert FIRST not in shown
     for expected in [
-        "retrying with ***",
+        "WARNING some.library retrying with ***",
+        "INFO some.library a log call that does not fit together",
         "deprecated ***",
         "RuntimeError: refused ***",
         "RuntimeError: thread saw ***",
         "RuntimeError: closing ***",
     ]:
         assert expected in shown, shown
+    assert "thread left" not in shown  # a thread that exits is not an error
     assert FIRST not in capsys.readouterr().err
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.usefixtures("logging_state", "far_from_utc")
+def test_ac_014_1_log_lines_carry_the_time_in_utc() -> None:
+    out = io.StringIO()
+    setup_logging(Redactor([FIRST]), stream=out)
+
+    logging.getLogger("some.library").warning("now")
+
+    stamp = datetime.strptime(out.getvalue().split()[0], "%Y-%m-%dT%H:%M:%SZ")
+    assert abs(datetime.now(UTC).replace(tzinfo=None) - stamp) < timedelta(minutes=1)
+    assert time.localtime().tm_gmtoff == 9 * 3600
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.usefixtures("logging_state")
+def test_ac_014_1_text_written_past_the_log_is_masked(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = io.StringIO()
+    setup_logging(Redactor([FIRST]), stream=out)
+    setup_logging(Redactor([FIRST]), stream=out)  # a second time changes nothing
+    alone = logging.getLogger("mindo.test.alone")
+    alone.propagate = False
+
+    try:
+        print(f"cannot connect with {FIRST}", file=sys.stderr)
+        print(f"the answer is {FIRST}")
+        sys.stderr.writelines([f"one {FIRST}\n", f"two {FIRST}\n"])
+        try:
+            fail_with(f"refused {FIRST}")
+        except RuntimeError:
+            traceback.print_exc()
+        alone.warning("nobody listens to %s", FIRST)
+    finally:
+        alone.propagate = True
+
+    written = capsys.readouterr()
+    assert FIRST not in written.out + written.err + out.getvalue()
+    assert "cannot connect with ***\none ***\ntwo ***\n" in written.err
+    assert "RuntimeError: refused ***" in written.err
+    assert written.out == "the answer is ***\n"
+    assert "nobody listens to ***" in out.getvalue()
+    assert sys.stderr.isatty() is False  # the rest of the stream is still there
+
+
+EXITS_WITH_TEXT = """
+import sys
+from mindo.logs import setup_logging
+from mindo.redact import Redactor
+setup_logging(Redactor([sys.argv[1]]))
+sys.exit("cannot connect with " + sys.argv[1])
+"""
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_text_given_on_exit_is_masked() -> None:
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", EXITS_WITH_TEXT, FIRST],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert done.returncode == 1
+    assert done.stderr == "cannot connect with ***\n"
+    assert done.stdout == ""
 
 
 class Closed(io.StringIO):
@@ -432,7 +604,7 @@ def test_ac_014_1_log_line_that_cannot_be_written_is_not_shown_elsewhere(
 
     logging.getLogger("some.library").warning("retrying with %s", FIRST)
 
-    assert FIRST not in capsys.readouterr().err
+    assert capsys.readouterr().err == "mindo: a log line could not be written\n"
 
 
 FULL_FILE = """\
@@ -629,9 +801,38 @@ def test_ac_014_6_only_a_regular_file_or_a_folder_is_accepted(tmp_path: Path) ->
         write_private(tmp_path / "folder", b"new")
     with pytest.raises(FileRefused):
         private_dir(tmp_path / "plain")
+    with pytest.raises(FileRefused):
+        private_dir(tmp_path / "plain" / "below")
+    # A pipe that someone reads opens without trouble; it is still not a file.
+    reader = os.open(tmp_path / "pipe", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(FileRefused):
+            write_private(tmp_path / "pipe", b"new")
+        assert os.read(reader, 10) == b""
+    finally:
+        os.close(reader)
 
     assert time.monotonic() - started < 2
     assert (tmp_path / "plain").read_bytes() == b"keep"
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_nothing_is_made_loose_and_tightened_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With nothing able to change a mode, what is made has to be private from the start.
+    monkeypatch.setattr(os, "chmod", lambda *args, **kwargs: None)
+    monkeypatch.setattr(os, "fchmod", lambda *args, **kwargs: None)
+    before = os.umask(0)
+    try:
+        folder = private_dir(tmp_path / "artifacts" / "2026")
+        write_private(folder / "report.pdf", b"%PDF-1.7")
+    finally:
+        os.umask(before)
+
+    assert mode_of(tmp_path / "artifacts") == 0o700
+    assert mode_of(folder) == 0o700
+    assert mode_of(folder / "report.pdf") == 0o600
 
 
 @pytest.mark.ac("AC-014-6")

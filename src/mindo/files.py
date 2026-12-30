@@ -52,6 +52,10 @@ def private_dir(path: str | os.PathLike[str]) -> Path:
             os.mkdir(folder, _FOLDER)
         except FileExistsError:
             continue  # made by someone else just now; the target is checked below anyway
+        except NotADirectoryError as error:
+            raise FileRefused(
+                error.errno, "is below something that is not a folder", os.fspath(folder)
+            ) from error
         os.chmod(folder, _FOLDER)  # a umask can take away even the owner's own access
     handle = _opened(target, os.O_RDONLY | os.O_DIRECTORY)
     try:

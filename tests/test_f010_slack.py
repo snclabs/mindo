@@ -23,3 +23,9 @@ def test_ac_006_3() -> None:
 @pytest.mark.ac("AC-006-4")
 def test_ac_006_4() -> None:
     pytest.fail("not built yet")
+
+
+# A messenger message is one of the places a secret must not reach (mindo.redact, F-002).
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_messages_are_sent_with_secrets_masked() -> None:
+    pytest.fail("not built yet")

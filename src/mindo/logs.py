@@ -5,8 +5,9 @@ import logging
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from types import TracebackType
-from typing import TextIO
+from typing import Any, TextIO, cast
 
 from mindo.redact import Redactor
 
@@ -43,6 +44,29 @@ class _Handler(logging.StreamHandler[TextIO]):
             sys.stderr.write("mindo: a log line could not be written\n")
 
 
+class _HidingStream:
+    """Stands in for a text stream; what is written to it has the secrets hidden first."""
+
+    def __init__(self, stream: TextIO, redactor: Redactor) -> None:
+        self.plain = stream
+        self._redactor = redactor
+
+    def write(self, text: str) -> int:
+        self.plain.write(self._redactor.text(text))
+        return len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.plain, name)
+
+
+def _plain(stream: TextIO) -> TextIO:
+    return stream.plain if isinstance(stream, _HidingStream) else stream
+
+
 def _uncaught(kind: type[BaseException], error: BaseException, trace: TracebackType | None) -> None:
     logging.getLogger("mindo").critical("uncaught error", exc_info=(kind, error, trace))
 
@@ -77,18 +101,29 @@ def setup_logging(
     """Send every log line, warning and uncaught error through the redactor to one stream.
 
     The stream is the standard error stream unless another is given. Handlers already on
-    the root logger are taken off, so that nothing is written past the redactor.
+    the root logger are taken off, so that nothing is logged past the redactor. Text that
+    is written straight to the standard output and error streams has its secrets hidden
+    too: the text given to sys.exit(), a traceback that a library prints by itself.
+
+    Not covered: what is written to those streams as bytes, and what a child process
+    writes to the streams it inherits.
     """
     formatter = RedactingFormatter(redactor, _FORMAT, _TIME_FORMAT)
     formatter.converter = time.gmtime
-    handler = _Handler(stream)
+    handler = _Handler(stream if stream is not None else _plain(sys.stderr))
     handler.setFormatter(formatter)
     root = logging.getLogger()
     for other in root.handlers[:]:
         root.removeHandler(other)
     root.addHandler(handler)
     root.setLevel(level)
+    # A logger that has no handler and does not pass its lines up uses this one.
+    logging.lastResort = handler
     logging.captureWarnings(True)
     sys.excepthook = _uncaught
     threading.excepthook = _uncaught_in_thread
     sys.unraisablehook = _unraisable
+    if sys.stdout is not None:
+        sys.stdout = cast(TextIO, _HidingStream(_plain(sys.stdout), redactor))
+    if sys.stderr is not None:
+        sys.stderr = cast(TextIO, _HidingStream(_plain(sys.stderr), redactor))
