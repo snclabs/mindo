@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 _results: dict[str, list[dict[str, Any]]] = {}
+_left_out: list[str] = []
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -33,8 +34,19 @@ def pytest_runtest_makereport(
             )
 
 
+def pytest_deselected(items: list[pytest.Item]) -> None:
+    _left_out.extend(item.nodeid for item in items)
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
-    out = Path(session.config.rootpath) / "build" / "ac-results.json"
-    out.parent.mkdir(exist_ok=True)
+    config = session.config
+    build = Path(config.rootpath) / "build"
+    build.mkdir(exist_ok=True)
     text = json.dumps(_results, ensure_ascii=False, indent=2, sort_keys=True)
-    out.write_text(text + "\n", encoding="utf-8")
+    (build / "ac-results.json").write_text(text + "\n", encoding="utf-8")
+    # Whether every test ran: results of a part of the tests prove less than they seem to.
+    run = {
+        "left_out": len(_left_out),
+        "only_some_paths": config.args_source == pytest.Config.ArgsSource.ARGS,
+    }
+    (build / "ac-run.json").write_text(json.dumps(run) + "\n", encoding="utf-8")

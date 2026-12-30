@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import signal
 import stat
 import string
 import subprocess
@@ -229,6 +230,36 @@ def test_ac_014_1_base64_shows_nothing_of_the_secret(
     assert MASK in shown[0]
 
 
+AROUND_BASE64: dict[str, Callable[[str], str]] = {
+    "percent": lambda text: quote(text, safe=""),
+    "percent of percent": lambda text: quote(quote(text, safe=""), safe=""),
+    "json, slashes escaped": lambda text: text.replace("/", "\\/"),
+}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("written", AROUND_BASE64)
+def test_ac_014_1_encoded_base64_shows_nothing_of_the_secret(written: str) -> None:
+    def shown(before: bytes, secret: bytes, after: bytes) -> str:
+        text = AROUND_BASE64[written](base64.b64encode(before + secret + after).decode())
+        return Redactor([secret.decode("utf-8", "surrogateescape")]).text(f"x {text} y")
+
+    # What is left is the same for two secrets of one length: no bit of either is in it.
+    # Here the character on each side of the secret's own is "/" for one of the two, so it
+    # stands in the text as an escape.
+    one, two = b"\xc3" + b"A" * 9 + b"\x03", b"\x41" + b"B" * 9 + b"\x00"
+    assert shown(b"\x00\x0f", one, b"\xff") == shown(b"\x00\x0f", two, b"\xff")
+    assert shown(b"\x00\x0f", one, b"\xff").count(MASK) == 1
+
+    rng = random.Random(written)
+    for _ in range(1000):
+        size = rng.randint(8, 20)
+        before, after = rng.randbytes(rng.randint(0, 5)), rng.randbytes(rng.randint(0, 5))
+        left = [shown(before, rng.randbytes(size), after) for _ in range(2)]
+        assert left[0] == left[1], (before, after, left)
+        assert MASK in left[0]
+
+
 def lower_hex(text: str) -> str:
     return re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), text)
 
@@ -282,6 +313,7 @@ ENCODERS: dict[str, Callable[[str], str]] = {
     "percent of percent, lower case": lambda text: quote(lower_hex(quote(text, safe="")), safe=""),
     "percent of a form": lambda text: quote(quote_plus(text), safe=""),
     "percent, percent sign kept": lambda text: quote(text, safe="%"),
+    "percent, backslash kept": lambda text: quote(text, safe="\\"),
     "json of percent": lambda text: json.dumps(quote(text))[1:-1].replace("/", "\\/"),
     "percent of base64": lambda text: quote(base64.b64encode(text.encode()).decode(), safe=""),
     "percent of percent of base64": lambda text: quote(
@@ -299,6 +331,17 @@ def test_ac_014_1_encoded_secret_is_masked(encoder: str, secret: str) -> None:
     shown = Redactor([secret]).text(f"begin {written} end")
 
     assert shown == "begin *** end"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_json_inside_json_with_line_separators_escaped_is_masked() -> None:
+    line, paragraph = chr(0x2028), chr(0x2029)
+    secret = f"café{line}second{paragraph}third"
+    inner = json.dumps(secret, ensure_ascii=False)[1:-1]
+    inner = inner.replace(line, "\\u2028").replace(paragraph, "\\u2029")
+    outer = json.dumps(inner, ensure_ascii=False)
+
+    assert Redactor([secret]).text(f"begin {outer} end") == 'begin "***" end'
 
 
 def some_secret(rng: random.Random) -> str:
@@ -321,6 +364,10 @@ def test_ac_014_1_any_secret_is_masked_however_it_is_written(encoder: str) -> No
 
 @pytest.mark.ac("AC-014-1")
 def test_ac_014_1_each_line_of_a_secret_of_several_lines_is_masked() -> None:
+    # Only a line that both starts and ends like the frame of a key file is left out.
+    framed = Redactor(["-----starts-like-one\nends-like-one-----\nplain-line-3\n"])
+    assert framed.text("-----starts-like-one, ends-like-one-----") == "***, ***"
+
     redactor = Redactor([PEM])
 
     assert redactor.text(PEM) == MASK
@@ -710,6 +757,20 @@ def mode_of(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
+def too_slow(signal_number: int, frame: object) -> None:
+    raise TimeoutError("still waiting after ten seconds")
+
+
+@pytest.fixture
+def no_hang() -> Iterator[None]:
+    # Opening a pipe that nobody reads waits for ever; fail the test instead.
+    before = signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(10)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, before)
+
+
 @pytest.fixture(params=[0o000, 0o022, 0o077, 0o777], ids=lambda mask: f"umask {mask:03o}")
 def umask(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[int]:
     # tmp_path is asked for so that it is made before the umask changes.
@@ -789,6 +850,7 @@ def test_ac_014_6_link_is_not_followed(tmp_path: Path) -> None:
 
 
 @pytest.mark.ac("AC-014-6")
+@pytest.mark.usefixtures("no_hang")
 def test_ac_014_6_only_a_regular_file_or_a_folder_is_accepted(tmp_path: Path) -> None:
     os.mkfifo(tmp_path / "pipe")
     (tmp_path / "folder").mkdir()
