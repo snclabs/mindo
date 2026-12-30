@@ -4,7 +4,10 @@ version = "0.0.0"
 description = "A self-directed AI agent that watches your messenger, takes requests and gets the work done on its own."
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "pydantic>=2.14",
+    "pyyaml>=6",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -20,11 +23,13 @@ dev = [
     "ruff>=0.17",
     "mypy>=1.19",
     "pip-audit>=2.9",
+    "types-pyyaml>=6.0.12.20261230",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-p no:cacheprovider --strict-markers"
 
 [tool.ruff]
@@ -35,9 +40,10 @@ target-version = "py314"
 select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = ["S101", "S311"]
 
 [tool.mypy]
 python_version = "3.14"
 strict = true
+plugins = ["pydantic.mypy"]
 files = ["src"]
