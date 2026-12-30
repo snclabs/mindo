@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, cast
 
 import pytest
@@ -163,17 +164,16 @@ def test_ac_012_8_forbidden_tool_is_not_offered_to_the_llm() -> None:
         tool("edit_page", "write"),
         tool("delete_page", "approval"),
         tool("pay_invoice", "forbidden"),
-        # Forbidden unless its rule says otherwise for a call: it can still be of use.
-        tool("reply", "forbidden", rule=lambda arguments, context: "write"),
+        tool("wire_money", "forbidden", rule=lambda arguments, context: "write"),
     )
 
     offered = [spec.name for spec in registry.specs()]
     known = [spec.name for spec in registry.specs(forbidden_too=True)]
 
-    assert offered == ["search", "edit_page", "delete_page", "reply"]
+    assert offered == ["search", "edit_page", "delete_page"]
     # The LLM's calls are checked against all of them, so that a call of a forbidden tool
     # is answered as forbidden.
-    assert known == ["search", "edit_page", "delete_page", "pay_invoice", "reply"]
+    assert known == ["search", "edit_page", "delete_page", "pay_invoice", "wire_money"]
 
 
 class Shifting(Mapping[str, Any]):
@@ -211,6 +211,41 @@ async def test_ac_012_7_what_is_judged_is_what_runs() -> None:
     assert work.calls[0][0] == {"to": "C0000000001"}
     assert work.calls[1][0] == {"to": "C0000000001", "more": {"cc": ["C0000000001"]}}
 
+    # The same holds for what lies deeper, and for a call that waits for approval: the
+    # fingerprint, the words for the approver and the run are of one reading.
+    deletes = Recorder("deleted")
+    waiting = registry_of(tool("delete_page", "approval", deletes))
+    asked = await waiting.call("delete_page", {"where": Shifting()})
+    assert asked.fingerprint == fingerprint("delete_page", {"where": {"to": "C0000000001"}})
+    assert asked.what == 'delete_page {"where": {"to": "C0000000001"}}'
+    await waiting.call("delete_page", {"where": Shifting()}, approved=asked.fingerprint)
+    assert deletes.calls == [({"where": {"to": "C0000000001"}}, None)]
+
+
+WRITTEN_ALIKE: list[tuple[dict[Any, Any], dict[Any, Any]]] = [
+    ({1: "x"}, {"1": "x"}),
+    ({True: "x"}, {"true": "x"}),
+    ({None: "x"}, {"null": "x"}),
+    ({"a": (1, 2)}, {"a": [1, 2]}),
+]
+
+
+@pytest.mark.ac("AC-012-7")
+@pytest.mark.parametrize(("given", "written"), WRITTEN_ALIKE)
+async def test_ac_012_7_arguments_that_are_written_alike_are_one_call(
+    given: dict[Any, Any], written: dict[Any, Any]
+) -> None:
+    work = Recorder()
+    registry = registry_of(tool("delete_page", "approval", work))
+
+    outcome = await registry.call(
+        "delete_page", given, approved=fingerprint("delete_page", written)
+    )
+
+    # What runs is the call as it is written down, which is the one that was approved.
+    assert outcome.status == "done"
+    assert work.calls == [(written, None)]
+
 
 @pytest.mark.ac("AC-012-7")
 async def test_ac_012_7_approver_is_shown_what_does_not_show_by_itself() -> None:
@@ -229,16 +264,124 @@ async def test_ac_012_7_approver_is_shown_what_does_not_show_by_itself() -> None
     assert "두 줄\\n입니다" in outcome.what
 
 
+# Characters that count as letters, symbols or marks and yet show nothing, or are drawn
+# over the character before them.
+NOT_WHAT_THEY_SEEM = [
+    0x00AD,
+    0x034F,
+    0x115F,
+    0x1160,
+    0x17B4,
+    0x180B,
+    0x2800,
+    0x3164,
+    0xFE0F,
+    0xFFA0,
+    0x0338,
+    0x20DE,
+    0xE0001,
+    0xE0100,
+]
+
+
+@pytest.mark.ac("AC-012-7")
+@pytest.mark.parametrize("code", NOT_WHAT_THEY_SEEM, ids=lambda code: f"U+{code:04X}")
+def test_ac_012_7_character_that_is_not_what_it_seems_is_written_out(code: int) -> None:
+    written = f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+
+    shown = describe("delete_page", {"id": "42" + chr(code)})
+
+    assert shown == f'delete_page {{"id": "42{written}"}}'
+
+
+@pytest.mark.ac("AC-012-7")
+def test_ac_012_7_words_for_the_approver_are_the_call_and_nothing_else() -> None:
+    # Writing of other languages stays readable, marks and all.
+    plain = {"title": "보고서 초안", "note": "naïve café", "thai": "สวัสดี", "hindi": "नमस्ते"}
+    assert describe("edit_page", plain) == "edit_page " + json.dumps(
+        plain, ensure_ascii=False, sort_keys=True
+    )
+    # The order the arguments came in does not change the words.
+    assert describe("edit_page", {"b": 1, "a": 2}) == describe("edit_page", {"a": 2, "b": 1})
+    # A character written out cannot be taken for other characters that follow each other.
+    beyond = describe("edit_page", {"id": chr(0xE0001)})
+    assert beyond != describe("edit_page", {"id": chr(0xE000) + "1"})
+    # Text that is the escape itself reads differently from the character it stands for.
+    assert describe("edit_page", {"id": "42\\u200b"}) != describe("edit_page", {"id": "42​"})
+
+
 @pytest.mark.ac("AC-012-7")
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), {1, 2}, object()])
-async def test_ac_012_7_call_that_cannot_be_written_down_is_not_run(value: Any) -> None:
+@pytest.mark.parametrize("action_class", ["approval", "read"])
+async def test_ac_012_7_call_that_cannot_be_written_down_is_not_run(
+    value: Any, action_class: str
+) -> None:
     work = Recorder()
-    registry = registry_of(tool("delete_page", "approval", work))
+    registry = registry_of(tool("delete_page", action_class, work))
 
     outcome = await registry.call("delete_page", {"id": value})
 
     # Without a fingerprint there is nothing an approval could be given for.
     assert outcome.status == "failed"
+    assert work.calls == []
+
+
+@pytest.mark.ac("AC-012-7")
+async def test_ac_012_7_arguments_nested_without_end_are_never_an_error() -> None:
+    work = Recorder()
+    registry = registry_of(tool("delete_page", "approval", work), tool("search", "read", work))
+
+    statuses = []
+    for depth in (500, 5_000, 200_000):
+        deep: Any = "x"
+        for _ in range(depth):
+            deep = {"in": deep}
+        statuses.append((await registry.call("delete_page", {"id": deep})).status)
+    not_an_object = await registry.call("search", cast(Any, ["id", "42"]))
+
+    # However deep, the call is answered: it waits for approval, or it cannot be read.
+    assert set(statuses) <= {"needs_approval", "failed"}
+    assert statuses[-1] == "failed"
+    assert not_an_object.status == "failed"
+    assert work.calls == []
+
+
+NOT_THE_APPROVAL: list[Any] = [
+    "",
+    " ",
+    "approved",
+    lambda mark: mark[:32],
+    lambda mark: mark.upper(),
+    lambda mark: f" {mark}",
+    lambda mark: f"{mark}\n",
+    lambda mark: mark.encode(),
+    lambda mark: [mark],
+    True,
+    1,
+]
+
+
+class EqualToAnything(str):
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __ne__(self, other: object) -> bool:
+        return False
+
+    __hash__ = str.__hash__
+
+
+@pytest.mark.ac("AC-012-7")
+@pytest.mark.parametrize("given", [*NOT_THE_APPROVAL, EqualToAnything("yes")])
+async def test_ac_012_7_only_the_fingerprint_itself_is_an_approval(given: Any) -> None:
+    work = Recorder()
+    registry = registry_of(tool("delete_page", "approval", work))
+    mark = fingerprint("delete_page", THE_CALL)
+
+    approved = given(mark) if callable(given) else given
+    outcome = await registry.call("delete_page", THE_CALL, approved=approved)
+
+    assert outcome.status == "needs_approval"
     assert work.calls == []
 
 
@@ -365,8 +508,14 @@ def fails(arguments: Mapping[str, Any], context: Any) -> ActionClass:
 @pytest.mark.ac("AC-012-7")
 @pytest.mark.parametrize(
     "rule",
-    [fails, lambda arguments, context: "yes", lambda arguments, context: None],
-    ids=["fails", "answers something else", "answers nothing"],
+    [
+        fails,
+        lambda arguments, context: "yes",
+        lambda arguments, context: None,
+        lambda arguments, context: ["write"],
+        lambda arguments, context: EqualToAnything("yes"),
+    ],
+    ids=["fails", "answers something else", "answers nothing", "answers a list", "a trick"],
 )
 async def test_ac_012_7_rule_that_does_not_answer_properly_never_lets_a_call_run(rule: Any) -> None:
     work = Recorder()
@@ -400,6 +549,19 @@ async def test_ac_012_8_forbidden_tool_is_never_run() -> None:
     assert refused.status == with_approval.status == "forbidden"
     assert "forbidden" in refused.content
     assert refused.fingerprint is None
+    assert work.calls == []
+
+    # The same for an endpoint of an API, and whatever a rule of the tool would say.
+    api = Api.model_validate({**ORDERS, "operations": {"GET /orders/{id}": "forbidden"}})
+    of_endpoint = registered_class(api.default_class, api.operations, "GET /orders/{id}")
+    assert of_endpoint == ("forbidden", "unknown")
+    for says in ("read", "write", "approval"):
+        opened = tool(
+            "read_order", of_endpoint[0], work, rule=lambda arguments, context, says=says: says
+        )
+        mark = fingerprint("read_order", {"id": "42"})
+        outcome = await registry_of(opened).call("read_order", {"id": "42"}, approved=mark)
+        assert outcome.status == "forbidden"
     assert work.calls == []
 
 
@@ -456,6 +618,48 @@ async def test_ac_012_5_tool_that_fails_gives_a_failure_not_an_error() -> None:
         await registry.call("wait", {})
 
 
+class Unprintable(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no words for it")
+
+
+@pytest.mark.ac("AC-012-5")
+async def test_ac_012_5_call_always_says_what_came_of_it() -> None:
+    def not_awaited(arguments: Mapping[str, Any], context: Any) -> str:
+        return "done at once"
+
+    cannot_be_text = [{(1, 2): "x"}, {b"key": 1}, {frozenset({1}): 1}]
+    registry = registry_of(
+        tool("speechless", "read", Recorder(Unprintable())),
+        Tool(ToolSpec("plain", "", {"type": "object"}), "read", cast(Any, not_awaited)),
+        *(tool(f"odd_{index}", "write", Recorder(odd)) for index, odd in enumerate(cannot_be_text)),
+    )
+
+    failed = await registry.call("speechless", {})
+    plain = await registry.call("plain", {})
+    odd = [await registry.call(f"odd_{index}", {}) for index in range(len(cannot_be_text))]
+    no_name = [await registry.call(cast(Any, name), {}) for name in (None, 1, ["search"], b"x")]
+
+    assert (failed.status, failed.content) == ("failed", "Unprintable")
+    assert (plain.status, plain.content) == ("done", "done at once")
+    # The work was done. A result that cannot be shown does not make it a failure, which
+    # would have the work done again.
+    assert {outcome.status for outcome in odd} == {"done"}
+    assert {outcome.status for outcome in no_name} == {"unknown_tool"}
+
+
+@pytest.mark.ac("AC-012-7")
+async def test_ac_012_7_what_is_not_written_for_a_tool_is_not_made_up() -> None:
+    registry = registry_of(tool("delete_page", "approval"))
+
+    outcome = await registry.call("delete_page", {"id": "42"})
+
+    # Whether it can be undone was not registered: the approver is not told that it can.
+    assert outcome.reversible == "unknown"
+    assert fingerprint("t", MappingProxyType({"a": 1})) == fingerprint("t", {"a": 1})
+    assert fingerprint("t", {"a": MappingProxyType({"b": 1})}) == fingerprint("t", {"a": {"b": 1}})
+
+
 @pytest.mark.ac("AC-014-1")
 async def test_ac_014_1_what_comes_back_from_a_call_has_secrets_masked() -> None:
     work = Recorder({"token": HIDDEN, "note": f"use {HIDDEN}"})
@@ -478,3 +682,9 @@ async def test_ac_014_1_what_comes_back_from_a_call_has_secrets_masked() -> None
     # The tool itself is given the arguments as they are, and the approval is for those.
     assert work.calls == [({"key": HIDDEN}, None)]
     assert waiting.fingerprint == fingerprint("delete_page", {"id": "42", "key": HIDDEN})
+
+    # A long name is cut for showing. The cut does not go through a secret.
+    for lead in range(60, 90):
+        long_name = await registry.call("x" * lead + HIDDEN + "y" * 40, {})
+        assert not any(HIDDEN[:size] in long_name.content for size in range(4, len(HIDDEN) + 1))
+        assert len(long_name.content) < 120

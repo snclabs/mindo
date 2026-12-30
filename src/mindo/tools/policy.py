@@ -6,6 +6,7 @@ rule built into the tool. Neither reads what the LLM said about the call.
 
 import hashlib
 import json
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
@@ -18,6 +19,28 @@ _DECISIONS: dict[str, Decision] = {
     "approval": "approval",
     "forbidden": "forbidden",
 }
+# Characters that take no room or look like a space though they count as letters or
+# symbols: the ones Unicode says to ignore when showing text, and the blank of Braille.
+_UNSEEN = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
 
 
 def _plain(value: Any) -> Any:
@@ -26,20 +49,36 @@ def _plain(value: Any) -> Any:
     raise TypeError(f"{type(value).__name__} is not JSON")
 
 
+def as_written(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments as their JSON says: plain values, read once.
+
+    Raises when they are not an object of JSON values. Arguments that only look alike
+    (the key 1 and the key "1", a tuple and a list) come out as the one thing they are
+    written as, so a fingerprint cannot stand for two calls.
+    """
+    written = json.dumps(arguments, allow_nan=False, default=_plain)
+    read = json.loads(written)
+    if not isinstance(read, dict):
+        raise TypeError("the arguments are not an object")
+    return read
+
+
 def decide(tool: Tool, arguments: Mapping[str, Any], context: Any = None) -> Decision:
     """Whether this call may run, needs approval first, or is forbidden.
 
-    A class that is none of the four, or a rule that fails, never means "go ahead": the
-    call then needs approval, and stays forbidden if the tool is registered as forbidden.
+    A tool registered as forbidden is forbidden, whatever its rule says. For any other
+    tool its rule, if it has one, decides for this call. A class that is none of the
+    four, or a rule that fails, never means "go ahead": the call then needs approval.
     """
-    unsure: Decision = "forbidden" if tool.action_class == "forbidden" else "approval"
+    if tool.action_class == "forbidden":
+        return "forbidden"
     action_class: Any = tool.action_class
     if tool.rule is not None:
         try:
             action_class = tool.rule(arguments, context)
         except Exception:
-            return unsure
-    return _DECISIONS.get(action_class, unsure) if isinstance(action_class, str) else unsure
+            return "approval"
+    return _DECISIONS.get(action_class, "approval") if type(action_class) is str else "approval"
 
 
 def fingerprint(name: str, arguments: Mapping[str, Any]) -> str:
@@ -54,15 +93,35 @@ def fingerprint(name: str, arguments: Mapping[str, Any]) -> str:
     return hashlib.sha256(written.encode("ascii")).hexdigest()
 
 
+def _shows(char: str, before: str) -> bool:
+    """Whether the character can be seen for what it is where it stands."""
+    code = ord(char)
+    if not char.isprintable() or any(first <= code <= last for first, last in _UNSEEN):
+        return False
+    if unicodedata.category(char) in ("Mn", "Me"):
+        # A mark that is drawn onto the character before it. It belongs to the writing
+        # of many languages; on a digit or a Latin letter it changes what one reads.
+        return bool(before) and not before.isascii()
+    return True
+
+
 def describe(name: str, arguments: Mapping[str, Any]) -> str:
     """The call in words for an approver: the tool and all of its arguments as they are.
 
-    Characters that do not show, or that change the direction of the text, are written as
-    escapes, so that what the approver reads is what will run.
+    Characters that do not show, that change the direction of the text, or that are
+    drawn over an ASCII character are written as escapes, so that what the approver
+    reads is what will run.
     """
     written = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=_plain)
     text = f"{name} {written}"
-    return "".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+    shown = []
+    for index, char in enumerate(text):
+        if _shows(char, text[index - 1] if index else ""):
+            shown.append(char)
+        else:
+            code = ord(char)
+            shown.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+    return "".join(shown)
 
 
 def registered_class(

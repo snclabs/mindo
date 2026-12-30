@@ -1,6 +1,6 @@
 """The registry of tools, and the one way a tool is run."""
 
-import copy
+import inspect
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -8,10 +8,11 @@ from typing import Any
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
 from mindo.tools.base import Outcome, Tool
-from mindo.tools.policy import decide, describe, fingerprint
+from mindo.tools.policy import as_written, decide, describe, fingerprint
 
 _FORBIDDEN = "This action is forbidden here. It is not done, with or without approval."
 _NEEDS_APPROVAL = "This action needs the approval of an approver before it is done."
+_NOT_SHOWN = "(the tool ran; what it gave back cannot be shown)"
 _LONGEST_NAME = 80
 
 
@@ -38,7 +39,7 @@ class Registry:
         self._tools[tool.spec.name] = tool
 
     def specs(self, *, forbidden_too: bool = False) -> list[ToolSpec]:
-        """The tools to offer to the LLM: all but those that are forbidden outright.
+        """The tools to offer to the LLM: all but the forbidden ones.
 
         With forbidden_too, every tool there is: the list to check the LLM's calls
         against, so that a call of a forbidden tool is answered as forbidden and not as
@@ -47,8 +48,14 @@ class Registry:
         return [
             tool.spec
             for tool in self._tools.values()
-            if forbidden_too or tool.action_class != "forbidden" or tool.rule is not None
+            if forbidden_too or tool.action_class != "forbidden"
         ]
+
+    def _failure(self, error: BaseException) -> str:
+        try:
+            return self._redactor.text(f"{type(error).__name__}: {error}")
+        except Exception:
+            return type(error).__name__  # an error that cannot even be printed
 
     async def call(
         self,
@@ -65,29 +72,36 @@ class Registry:
         Nothing in the arguments or the context stands for that. The context is handed
         to the tool and to its rule as it is.
         """
-        tool = self._tools.get(name)
+        tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
-            shown = self._redactor.text(name[:_LONGEST_NAME])
+            # Hidden first and cut afterwards: a cut through a secret leaves part of it.
+            shown = self._redactor.text(str(name))[:_LONGEST_NAME]
             return Outcome("unknown_tool", f'No tool is named "{shown}".')
         try:
-            # One copy is judged, described, approved and run. The arguments given cannot
-            # be changed under the rules afterwards, nor read differently a second time.
-            arguments = copy.deepcopy(dict(arguments))
+            # The arguments are written down once, as JSON. What is judged, described,
+            # approved and run is that one writing of them: they cannot be changed under
+            # the rules afterwards, read differently a second time, or be two things
+            # that are written alike.
+            arguments = as_written(arguments)
         except Exception as error:
             return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
         decision = decide(tool, arguments, context)
         if decision == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)
         if decision == "approval":
-            try:
-                mark = fingerprint(name, arguments)
-                what = self._redactor.text(describe(name, arguments))
-            except (TypeError, ValueError) as error:
-                return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
-            if approved != mark:
+            mark = fingerprint(name, arguments)
+            what = self._redactor.text(describe(name, arguments))
+            if type(approved) is not str or approved != mark:
                 return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, tool.reversible)
         try:
-            result = await tool.run(arguments, context)
+            result = tool.run(arguments, context)
+            if inspect.isawaitable(result):
+                result = await result
         except Exception as error:
-            return Outcome("failed", self._redactor.text(f"{type(error).__name__}: {error}"))
-        return Outcome("done", self._redactor.text(_text(self._redactor.data(result))))
+            return Outcome("failed", self._failure(error))
+        try:
+            shown = self._redactor.text(_text(self._redactor.data(result)))
+        except Exception:
+            # The tool has done its work. Calling that a failure would have it done again.
+            shown = _NOT_SHOWN
+        return Outcome("done", shown)
