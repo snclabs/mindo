@@ -44,7 +44,7 @@ def wait_for_state(state_file: Path, seconds: float) -> dict[str, Any]:
 def probe_capture() -> dict[str, Any]:
     import mss
 
-    with mss.mss() as grabber:
+    with mss.MSS() as grabber:
         shot = grabber.grab(grabber.monitors[0])
     pixels = shot.rgb
     width, height = shot.size
@@ -201,7 +201,8 @@ def main() -> int:
         finally:
             window.terminate()
             window.wait(timeout=10)
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+    # ASCII only: the Windows runner's console cannot encode Korean text.
+    print(json.dumps(results, ensure_ascii=True, indent=2))
     return 0
 
 

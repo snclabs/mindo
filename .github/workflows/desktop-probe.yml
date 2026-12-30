@@ -18,7 +18,7 @@ jobs:
   probe:
     name: probe (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
             xvfb openbox dbus-x11 at-spi2-core gir1.2-atspi-2.0 \
             libgirepository-2.0-dev libcairo2-dev pkg-config gcc \
             libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
