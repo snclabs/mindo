@@ -1,5 +1,6 @@
 """Value types used in the configuration: secrets, durations and web addresses."""
 
+import ipaddress
 import re
 from datetime import timedelta
 from typing import Annotated, Any
@@ -10,7 +11,8 @@ from pydantic_core import PydanticCustomError
 
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DURATION = re.compile(r"(\d{1,12})([smhdy])")
-_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# A label of a host name: letters of any script, digits, "_" and, inside, "-".
+_HOST_LABEL = r"\w(?:[\w-]{0,61}\w)?"
 _HOST_NAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "y": 365 * 86400}
 LONGEST_DURATION_SECONDS = 100 * _UNIT_SECONDS["y"]
@@ -94,11 +96,21 @@ def _web_address(value: str) -> str:
     return value
 
 
+def _is_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _host_name(value: str) -> str:
-    if len(value) > 253 or not _HOST_NAME.fullmatch(value):
+    named = len(value) <= 253 and _HOST_NAME.fullmatch(value) is not None
+    if not named and not _is_address(value):
         raise PydanticCustomError(
             "host_name",
-            "must be a host name alone, such as pypi.org: no scheme, port, path or wildcard",
+            "must be a host name or address alone, such as pypi.org: "
+            "no scheme, port, path or wildcard",
         )
     return value.lower()
 

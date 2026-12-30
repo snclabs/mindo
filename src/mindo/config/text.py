@@ -1,11 +1,12 @@
 """Reading the configuration file as strict YAML.
 
-Whatever the file holds, reading it ends in a mapping or in ConfigError. No error
+Whatever the file holds, reading it ends in a document or in ConfigError. No error
 from the YAML library travels with that ConfigError and no message quotes the
 file, because a line that fails to parse is often a secret written by mistake.
 """
 
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -15,22 +16,60 @@ from mindo.config.problems import ConfigError, Problem
 
 BYTE_ORDER_MARK = b"\xef\xbb\xbf"
 LARGEST_FILE_BYTES = 1_000_000
+# The hints below read the text line by line; a longer line is left out of them.
+_LONGEST_LINE_FOR_HINTS = 2000
 
-_SECRET_KEYS = frozenset(
-    {"database_url", "token", "bot_token", "app_token", "value", "password", "emergency_webhook"}
+# Where a secret goes, as the keys leading to it. "*" stands for any key.
+_SECRET_PATHS = (
+    ("database_url",),
+    ("emergency_webhook",),
+    ("llm", "token"),
+    ("mcp_servers", "token"),
+    ("mcp_servers", "env", "*"),
+    ("apis", "auth", "token"),
+    ("apis", "auth", "value"),
+    ("apis", "auth", "password"),
+    ("messengers", "bot_token"),
+    ("messengers", "app_token"),
+    ("resources", "token"),
+    ("executors", "token"),
 )
-_KEY_AND_VALUE = re.compile(r"\s*(?:-\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*:[ \t]*(.*)")
+_SETTING = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _REFERENCE_AS_WRITTEN = re.compile(r"""(["']?)\$\{[A-Za-z_][A-Za-z0-9_]*\}\1\s*(?:#.*)?""")
+
+
+@dataclass
+class Document:
+    """What the file holds, and for every mapping in it where each key is written."""
+
+    data: dict[str, Any]
+    # id(mapping) -> (written inside {...}?, key -> (line, column))
+    key_marks: dict[int, tuple[bool, dict[str, tuple[int, int]]]] = field(default_factory=dict)
+
+    def place_of(self, mapping: Any, key: str) -> str | None:
+        """ "line 12", or "line 3, column 40" for a key inside {...}; None when not known."""
+        braced, marks = self.key_marks.get(id(mapping), (False, {}))
+        mark = marks.get(key)
+        if mark is None:
+            return None
+        return f"line {mark[0]}, column {mark[1]}" if braced else f"line {mark[0]}"
 
 
 class _Refused(Exception):
     """The file cannot be used. Carries the reason and, when known, the line."""
 
-    def __init__(self, reason: str, line: int | None = None, syntax: bool = False) -> None:
+    def __init__(
+        self,
+        reason: str,
+        line: int | None = None,
+        syntax: bool = False,
+        bracket_line: int | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.line = line
         self.syntax = syntax
+        self.bracket_line = bracket_line
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -38,16 +77,22 @@ class _StrictLoader(yaml.SafeLoader):
 
     A plain value is a boolean only as true/false, a number only as plain decimal
     digits, and otherwise text: dates, yes/no and numbers with leading zeros stay
-    as written. Aliases, repeated keys and keys that are not text are refused.
+    as written. Anchors, aliases, repeated keys and keys that are not text are refused.
     """
 
     yaml_implicit_resolvers = {}  # noqa: RUF012 - replaced, not shared with SafeLoader
 
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self.key_marks: dict[int, tuple[bool, dict[str, tuple[int, int]]]] = {}
+
     def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
-        if self.check_event(yaml.AliasEvent):
-            event = self.peek_event()  # type: ignore[no-untyped-call]
-            line = event.start_mark.line + 1
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        line = event.start_mark.line + 1
+        if isinstance(event, yaml.AliasEvent):
             raise _Refused("uses a YAML alias, which is not supported", line, syntax=True)
+        if getattr(event, "anchor", None) is not None:
+            raise _Refused("uses a YAML anchor, which is not supported", line, syntax=True)
         return super().compose_node(parent, index)
 
     def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
@@ -64,7 +109,11 @@ class _StrictLoader(yaml.SafeLoader):
         if isinstance(value, str) and any(
             0xD800 <= ord(character) <= 0xDFFF for character in value
         ):
-            raise _Refused("has text that is not valid Unicode", line)
+            # A character written as two escapes arrives as its two halves.
+            try:
+                value = value.encode("utf-16", "surrogatepass").decode("utf-16")
+            except UnicodeError:
+                raise _Refused("has text that is not valid Unicode", line) from None
         return value
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
@@ -77,18 +126,31 @@ class _StrictLoader(yaml.SafeLoader):
             if key in seen:
                 # The key is not named: text after a comma in an unquoted value ends up as one.
                 raise _Refused("has the same key twice", line)
-            if node.flow_style and isinstance(value_node, yaml.ScalarNode) and not value_node.value:
-                if value_node.style is None:
-                    raise _Refused(
-                        "has an entry without a value inside {...}; "
-                        "a value that contains a comma must be in quotes",
-                        line,
-                        syntax=True,
-                    )
+            empty = isinstance(value_node, yaml.ScalarNode) and not value_node.value
+            if node.flow_style and empty and value_node.style is None:
+                raise _Refused(
+                    "has an entry without a value inside {...}; "
+                    "a value that contains a comma must be in quotes",
+                    line,
+                    syntax=True,
+                )
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
 
+def _construct_map(loader: _StrictLoader, node: yaml.MappingNode) -> Any:
+    data: dict[str, Any] = {}
+    yield data
+    data.update(loader.construct_mapping(node))
+    marks = {
+        key_node.value: (key_node.start_mark.line + 1, key_node.start_mark.column + 1)
+        for key_node, _value_node in node.value
+        if isinstance(key_node, yaml.ScalarNode)
+    }
+    loader.key_marks[id(data)] = (bool(node.flow_style), marks)
+
+
+_StrictLoader.add_constructor("tag:yaml.org,2002:map", _construct_map)
 _StrictLoader.add_implicit_resolver(
     "tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$"), list("tf")
 )
@@ -104,48 +166,225 @@ _StrictLoader.add_implicit_resolver(
     "tag:yaml.org,2002:null", re.compile(r"^(?:null|~|)$"), ["n", "~", ""]
 )
 
+# ---------------------------------------------------------------------------------------
+# Hints for a file that is not valid YAML. They read the text as written, line by line and
+# with plain string operations (no pattern that could take long on an odd line), because
+# YAML could not parse it. They add to the message; they never replace where YAML stopped.
+# ---------------------------------------------------------------------------------------
 
-def _literal_secret(text: str) -> tuple[int, str] | None:
-    """The first line that sets a secret key to something other than ${NAME}, with the key.
 
-    Read from the text as written, so it works on a file YAML could not parse: a secret
-    typed in directly is the usual reason for that, and YAML may give up many lines later.
+def _split(line: str) -> tuple[int, str, str] | None:
+    """(indent, key, what follows it) of a "key: value" line; the key is "" for "- {...}"."""
+    if len(line) > _LONGEST_LINE_FOR_HINTS:
+        return None
+    body = line.lstrip(" ")
+    indent = len(line) - len(body)
+    while body.startswith("- "):
+        rest = body[2:].lstrip(" ")
+        indent += len(body) - len(rest)
+        body = rest
+    if body.startswith("{"):
+        return indent, "", body
+    colon = body.find(": ")
+    if colon == -1:
+        stripped = body.rstrip()
+        if not stripped.endswith(":"):
+            return None
+        key, written = stripped[:-1], ""
+    else:
+        key, written = body[:colon], body[colon + 2 :]
+    key = key.strip()
+    if not key or key[0] in "#\"'[&*!|>%@`" or any(character in key for character in "{}[],"):
+        return None
+    return indent, key, written
+
+
+def _braced_entries(written: str) -> list[tuple[str, str]]:
+    """The "key: value" pairs written directly inside a one-line {...}."""
+    pieces: list[str] = []
+    piece: list[str] = []
+    depth = 0
+    quote = ""
+    position = 0
+    while position < len(written):
+        character = written[position]
+        if quote:
+            piece.append(character)
+            if character == quote:
+                quote = ""
+        elif character in "\"'":
+            quote = character
+            piece.append(character)
+        elif written.startswith("${", position):
+            end = written.find("}", position)
+            end = len(written) - 1 if end == -1 else end
+            piece.append(written[position : end + 1])
+            position = end
+        elif character in "{[":
+            depth += 1
+            if depth > 1:
+                piece.append(character)
+        elif character in "}]":
+            depth -= 1
+            if depth <= 0:
+                break
+            piece.append(character)
+        elif character == "," and depth == 1:
+            pieces.append("".join(piece))
+            piece = []
+        else:
+            piece.append(character)
+        position += 1
+    pieces.append("".join(piece))
+    entries = []
+    for entry in pieces:
+        key, colon, value = entry.partition(":")
+        if colon and _SETTING.fullmatch(key.strip()):
+            entries.append((key.strip(), value))
+    return entries
+
+
+def _is_secret_path(path: tuple[str, ...]) -> bool:
+    return any(
+        len(path) == len(known) and all(k in ("*", p) for k, p in zip(known, path, strict=True))
+        for known in _SECRET_PATHS
+    )
+
+
+def _is_literal(written: str) -> bool:
+    written = written.strip()
+    if not written or written.startswith("#"):
+        return False
+    return not _REFERENCE_AS_WRITTEN.fullmatch(written)
+
+
+def _literal_secrets(lines: list[str]) -> list[tuple[int, str]]:
+    """Lines that set a secret to something other than ${NAME}, each with its key.
+
+    Follows indentation to know which keys lead to a line, so a setting that only
+    shares its name with a secret (a tool called "token", say) is not taken for one.
     """
-    for number, line in enumerate(text.splitlines(), start=1):
-        match = _KEY_AND_VALUE.fullmatch(line)
-        if match is None or match.group(1) not in _SECRET_KEYS:
+    found: list[tuple[int, str]] = []
+    open_keys: list[tuple[int, str]] = []
+    for number, line in enumerate(lines, start=1):
+        parts = _split(line)
+        if parts is None:
             continue
-        written = match.group(2).strip()
-        if written and not written.startswith("#") and not _REFERENCE_AS_WRITTEN.fullmatch(written):
-            return number, match.group(1)
+        indent, key, written = parts
+        while open_keys and open_keys[-1][0] >= indent:
+            open_keys.pop()
+        path = tuple(name for _indent, name in open_keys)
+        if key:
+            path = (*path, key)
+            open_keys.append((indent, key))
+            if _is_secret_path(path) and _is_literal(written):
+                found.append((number, key))
+        if key == "" or written.lstrip().startswith("{"):
+            for inner_key, inner_written in _braced_entries(written):
+                if _is_secret_path((*path, inner_key)) and _is_literal(inner_written):
+                    found.append((number, inner_key))
+    return found
+
+
+def _open_quote(lines: list[str], stopped: int | None) -> int | None:
+    """The first line, up to where reading stopped, whose value opens a quote and leaves it open.
+
+    YAML carries such a quote on to the next quote character in the file, often many
+    lines down, and reports the trouble there.
+    """
+    limit = len(lines) if stopped is None else min(stopped, len(lines))
+    number = 1
+    while number <= limit:
+        parts = _split(lines[number - 1])
+        written = parts[2].strip() if parts else ""
+        quote = written[:1]
+        if quote not in ('"', "'") or not _odd_quotes(written, quote):
+            number += 1
+            continue
+        # The quote is open at the end of this line. A quoted value may run over several
+        # lines; it is a mistake when the next quote character is on a "key: value" line.
+        closing = number + 1
+        while closing <= limit and not _odd_quotes(lines[closing - 1], quote):
+            closing += 1
+        if closing > limit or _split(lines[closing - 1]) is not None:
+            return number
+        number = closing + 1
     return None
 
 
+def _odd_quotes(written: str, quote: str) -> bool:
+    escaped = written.count("\\" + quote) if quote == '"' else 0
+    return (written.count(quote) - escaped) % 2 == 1
+
+
+def _bare_reference_in_braces(line: str) -> bool:
+    """Whether a ${NAME} is written without quotes inside {...}, where YAML cannot read it."""
+    if len(line) > _LONGEST_LINE_FOR_HINTS:
+        return False
+    depth = 0
+    quote = ""
+    for position, character in enumerate(line):
+        if quote:
+            quote = "" if character == quote else quote
+        elif character in "\"'":
+            quote = character
+        elif line.startswith("${", position):
+            if depth > 0:
+                return True
+        elif character == "{":
+            depth += 1
+        elif character == "}":
+            depth = max(depth - 1, 0)
+    return False
+
+
 def _describe(refused: _Refused, text: str) -> str:
-    where = f" (line {refused.line})" if refused.line is not None else ""
-    message = f"{refused.reason}{where}"
-    literal = _literal_secret(text) if refused.syntax else None
-    if literal is not None:
-        line, key = literal
+    lines = text.splitlines()
+    # Reading can stop one past the end of the file; point at a line that exists.
+    line = min(refused.line, max(len(lines), 1)) if refused.line is not None else None
+    message = refused.reason + (f" (line {line})" if line is not None else "")
+    if not refused.syntax:
+        return message
+    bracket = refused.bracket_line
+    if bracket is not None and bracket != line:
+        message += f"; the {{...}} or [...] it is in opens on line {bracket}"
+    opened = _open_quote(lines, line)
+    if opened is not None and opened != line:
+        message += f"; a quote opened on line {opened} is not closed on that line"
+    near = [n for n in (line, bracket) if n is not None and 1 <= n <= len(lines)]
+    if any(_bare_reference_in_braces(lines[n - 1]) for n in near):
+        message += "; inside {...} a ${NAME} reference must be written in quotes"
+    # A secret typed in directly is the usual cause, and it is at or before the line where
+    # reading stopped: the line of the open quote or bracket if it is one, else the nearest.
+    literals = [
+        literal for literal in _literal_secrets(lines) if line is None or literal[0] <= line
+    ]
+    origins = [origin for origin in (opened, bracket) if origin is not None]
+    chosen = next((literal for literal in literals if literal[0] in origins), None)
+    if chosen is None and literals:
+        chosen = literals[-1]
+    if chosen is not None:
+        secret_line, key = chosen
+        # Under env any key is allowed, so that key is text from the file: not repeated.
+        what = key if any(key == known[-1] for known in _SECRET_PATHS) else "a secret"
         message += (
-            f"; line {line} sets {key} to something other than an environment variable "
-            "reference such as ${NAME}; a secret is never written in the file itself"
+            f"; line {secret_line} sets {what} to something other than an environment variable "
+            "reference such as ${NAME}, and a secret is never written in the file itself"
         )
     return message
 
 
-def _line_of(error: yaml.MarkedYAMLError) -> int | None:
-    """The line to point at: where an unfinished value began, else where reading stopped."""
-    began = error.context_mark
-    unfinished = error.context is not None and (
-        "flow" in error.context or "quoted" in error.context
-    )
-    mark = began if began is not None and unfinished else (error.problem_mark or began)
-    return mark.line + 1 if mark is not None else None
+def _refused_by_yaml(error: yaml.MarkedYAMLError) -> _Refused:
+    """Where YAML stopped, and for trouble inside {...} or [...] where that bracket opens."""
+    mark = error.problem_mark or error.context_mark
+    line = mark.line + 1 if mark is not None else None
+    in_bracket = error.context is not None and "flow" in error.context
+    bracket = error.context_mark.line + 1 if in_bracket and error.context_mark else None
+    return _Refused("is not valid YAML", line, syntax=True, bracket_line=bracket)
 
 
-def _parse(raw: bytes) -> tuple[dict[str, Any] | None, str | None]:
-    """Return (mapping, None), or (None, why the file cannot be used)."""
+def _parse(raw: bytes) -> tuple[Document | None, str | None]:
+    """Return (document, None), or (None, why the file cannot be used)."""
     if len(raw) > LARGEST_FILE_BYTES:
         return None, f"is larger than {LARGEST_FILE_BYTES} bytes"
     if raw.startswith(BYTE_ORDER_MARK):
@@ -156,23 +395,28 @@ def _parse(raw: bytes) -> tuple[dict[str, Any] | None, str | None]:
         line = raw.count(b"\n", 0, error.start) + 1
         return None, f"is not UTF-8 (line {line}); save it as UTF-8"
     try:
-        data = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
+        # Creating the loader already reads the text, and refuses some characters.
+        loader = _StrictLoader(text)
+        try:
+            data = loader.get_single_data()
+        finally:
+            loader.dispose()
     except _Refused as refused:
         return None, _describe(refused, text)
     except yaml.MarkedYAMLError as error:
-        return None, _describe(_Refused("is not valid YAML", _line_of(error), syntax=True), text)
+        return None, _describe(_refused_by_yaml(error), text)
     except Exception:
         return None, "cannot be read as YAML"
     if data is None:
-        return {}, None
+        return Document({}), None
     if not isinstance(data, dict):
         return None, "must be a mapping of keys to values at the top level"
-    return data, None
+    return Document(data, loader.key_marks), None
 
 
-def read_yaml(path: Path) -> dict[str, Any]:
-    """Return the file's top-level mapping, or raise ConfigError saying why it cannot be read."""
-    data: dict[str, Any] | None = None
+def read_yaml(path: Path) -> Document:
+    """Return what the file holds, or raise ConfigError saying why it cannot be read."""
+    document: Document | None = None
     try:
         with path.open("rb") as file:
             # One byte past the limit is enough to know the file is too large.
@@ -180,8 +424,8 @@ def read_yaml(path: Path) -> dict[str, Any]:
     except OSError as error:
         failure: str | None = f"cannot read {path}: {error.strerror}"
     else:
-        data, failure = _parse(raw)
-    if data is None:
+        document, failure = _parse(raw)
+    if document is None:
         # Raised here, outside any except block, so no earlier error is attached to it.
         raise ConfigError([Problem("file", failure or "cannot be read")])
-    return data
+    return document

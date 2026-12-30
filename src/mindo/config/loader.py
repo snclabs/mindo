@@ -1,16 +1,17 @@
 """Loading the configuration: read, check the shape, check what refers to what."""
 
+import difflib
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from mindo.config.model import Config, Target
+from mindo.config.model import Config, Target, setting_names
 from mindo.config.problems import ConfigError, Problem
-from mindo.config.text import read_yaml
+from mindo.config.text import Document, read_yaml
 from mindo.config.values import host_of
 
 _PLAIN_MESSAGES = {
@@ -20,50 +21,99 @@ _PLAIN_MESSAGES = {
     "union_tag_invalid": "has a type that is not known",
     "union_tag_not_found": "needs a type",
 }
-_LOOKS_LIKE_A_SETTING = re.compile(r"[a-z][a-z0-9_]{0,39}")
+_SETTING_NAMES = setting_names()
+# What a mistyped setting name can look like: one word, nothing YAML would have split.
+_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
+# What an item's name must look like to be shown: one plain word. A quote left open on
+# the name's line makes YAML run the following lines into the name.
+_NAME = re.compile(r"[\w.-]{1,60}")
 MOST_PROBLEMS_REPORTED = 200
 
 
-def _where(location: Sequence[int | str], data: Any) -> str:
-    """Turn a location such as ("llm", 0, "token") into "llm[main].token".
+def _at(where: str, place: str | None) -> str:
+    return f"{where} ({place})" if place is not None else where
 
-    Walks the raw data alongside the location so a list item shows its name, and
-    skips the labels a validator adds for the alternatives of a union.
+
+def _steps(
+    location: Sequence[int | str], document: Document
+) -> Iterator[tuple[int | str, Any, Any]]:
+    """The real steps of a location, each as (part, what it is taken from, what it leads to).
+
+    A validator's location also carries labels for the alternatives of a union. They are
+    not steps and are left out, including the label of the alternative chosen by "type",
+    which comes once, right after the mapping it describes, and can look like one of that
+    mapping's own keys (as "tool" does).
     """
-    text = ""
-    node: Any = data
+    node: Any = document.data
+    label_taken = False
     last = len(location) - 1
     for position, part in enumerate(location):
-        if isinstance(node, dict) and node.get("type") == part and position != last:
-            # The label of the alternative chosen by "type", not a key (even when the
-            # alternative is named like one of its own keys, as "tool" is).
-            continue
         if isinstance(part, int):
-            item = node[part] if isinstance(node, list) and part < len(node) else None
-            name = item.get("name") if isinstance(item, dict) else None
-            text += f"[{name if isinstance(name, str) else part}]"
-            node = item
+            item = node[part] if isinstance(node, list) and 0 <= part < len(node) else None
+            yield part, node, item
+            node, label_taken = item, False
+        elif isinstance(node, dict) and not label_taken and node.get("type") == part:
+            label_taken = True
         elif isinstance(node, dict) and part in node:
-            text += f".{part}" if text else part
-            node = node[part]
+            yield part, node, node[part]
+            node, label_taken = node[part], False
         elif position == last and (isinstance(node, dict) or node is None):
+            yield part, node, None  # a required key that is missing
+            node = None
+
+
+def _where(location: Sequence[int | str], document: Document) -> str:
+    """Turn a location such as ("llm", 0, "token") into "llm[main].token".
+
+    Only setting names are repeated. Any other key (the name of an environment variable
+    or a tool, or text that YAML took for a key, which may be a piece of a secret typed
+    into the file) is pointed at by where it is written instead. A list item shows its
+    name when that is one plain word, and its position otherwise.
+    """
+    text = ""
+    for part, parent, child in _steps(location, document):
+        if isinstance(part, int):
+            name = child.get("name") if isinstance(child, dict) else None
+            text += f"[{name if isinstance(name, str) and _NAME.fullmatch(name) else part}]"
+        elif part in _SETTING_NAMES:
             text += f".{part}" if text else part
+        else:
+            return _at(text or "file", document.place_of(parent, part))
     return text or "file"
 
 
-def _shape_problems(error: ValidationError, data: Any) -> list[Problem]:
+def _node_at(location: Sequence[int | str], document: Document) -> Any:
+    """The part of the file's data a location leads to."""
+    node: Any = document.data
+    for _part, _parent, child in _steps(location, document):
+        node = child
+    return node
+
+
+def _unknown_key(location: Sequence[int | str], document: Document) -> Problem:
+    key = str(location[-1])
+    parent = _where(location[:-1], document)
+    named = f"{parent}.{key}" if parent != "file" else key
+    if key in _SETTING_NAMES:
+        return Problem(named, "is not a known key here")
+    meant = difflib.get_close_matches(key, _SETTING_NAMES, n=1, cutoff=0.75)
+    if meant and _WORD.fullmatch(key):
+        return Problem(named, f"is not a known key; did you mean {meant[0]}?")
+    # Not a setting name nor close to one. It may be a piece of a value that YAML took
+    # for a key, so it is pointed at and not repeated.
+    place = document.place_of(_node_at(location[:-1], document), key)
+    return Problem(_at(parent, place), "has an unknown key")
+
+
+def _shape_problems(error: ValidationError, document: Document) -> list[Problem]:
     problems: dict[Problem, None] = {}
     for detail in error.errors(include_url=False, include_input=False, include_context=False):
-        location = detail["loc"]
+        if detail["type"] == "extra_forbidden":
+            problems[_unknown_key(detail["loc"], document)] = None
+            continue
         message = _PLAIN_MESSAGES.get(detail["type"], detail["msg"])
         message = message.removeprefix("Value error, ")
-        unknown_key = detail["type"] == "extra_forbidden"
-        if unknown_key and not _LOOKS_LIKE_A_SETTING.fullmatch(str(location[-1])):
-            # Not a mistyped setting name. It may be a piece of a value (of a secret, even)
-            # that YAML took for a key, so it is not repeated here.
-            location = location[:-1]
-            message = "has an unknown key that does not look like a setting name"
-        problems[Problem(_where(location, data), message)] = None
+        problems[Problem(_where(detail["loc"], document), message)] = None
     return list(problems)
 
 
@@ -191,13 +241,13 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     Secrets are taken from `env` (the process environment by default). Raises
     ConfigError listing every problem; nothing is started with a file that has one.
     """
-    data = read_yaml(path)
+    document = read_yaml(path)
     environment = os.environ if env is None else env
     config: Config | None = None
     try:
-        config = Config.model_validate(data, context={"env": environment})
+        config = Config.model_validate(document.data, context={"env": environment})
     except ValidationError as error:
-        problems = _shape_problems(error, data)
+        problems = _shape_problems(error, document)
     else:
         problems = _reference_problems(config)
     if problems or config is None:

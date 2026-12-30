@@ -222,8 +222,8 @@ class Resource(Strict):
 class HttpCheck(Strict):
     type: Literal["http"]
     url: WebAddress
-    expect_status: int = 200
-    max_seconds: Annotated[float, Field(gt=0, le=3600)] | None = None
+    expect_status: Annotated[int, Field(strict=True, ge=100, le=599)] = 200
+    max_seconds: Annotated[float, Field(strict=True, gt=0, le=3600)] | None = None
     expect_text: str | None = None
 
 
@@ -231,7 +231,7 @@ class CommandCheck(Strict):
     type: Literal["command"]
     run: Name
     image: Name = "mindo-sandbox"
-    expect_exit: int = 0
+    expect_exit: Annotated[int, Field(strict=True, ge=0, le=255)] = 0
     expect_text: str | None = None
 
 
@@ -286,7 +286,7 @@ class Limits(Strict):
     question_hours: Count = 24
     stuck_minutes: Count = 30
     daily_tokens: Count = 10_000_000
-    daily_tokens_warn_percent: Annotated[int, Field(ge=1, le=100)] = 80
+    daily_tokens_warn_percent: Annotated[int, Field(strict=True, ge=1, le=100)] = 80
     ack_seconds_api: Count = 30
     ack_seconds_screen: Count = 60
     problem_after_bad_checks: Count = 2
@@ -362,3 +362,12 @@ class Config(Strict):
     executor_hub: ExecutorHub | None = None
     executors: list[Executor] = Field(default_factory=list)
     phrases: Phrases = Field(default_factory=Phrases)
+
+
+def setting_names() -> frozenset[str]:
+    """Every key the file can have, at any level, as it is written in the file."""
+    return frozenset(
+        info.alias or name
+        for model in Strict.__subclasses__()
+        for name, info in model.model_fields.items()
+    )

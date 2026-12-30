@@ -1,7 +1,9 @@
 """Reading and validating the configuration file."""
 
 import random
+import time
 import traceback
+import tracemalloc
 from datetime import timedelta
 from pathlib import Path
 
@@ -203,6 +205,7 @@ def test_ac_001_2_duplicate_key_names_key_and_line(tmp_path: Path) -> None:
     assert len(found) == 1
     assert "twice" in found[0]
     assert "line 7" in found[0], found
+    assert "model" not in found[0]
 
 
 @pytest.mark.ac("AC-001-2")
@@ -258,7 +261,7 @@ SECRET_PLACES = [
     ("database_url", "database_url: ${DB_URL}", "database_url: postgresql://u:literal-1@db/x"),
     ("llm[main].token", "token: ${LLM_TOKEN}", "token: literal-1"),
     ("mcp_servers[wiki].token", "token: ${WIKI_TOKEN}", "token: literal-1"),
-    ("mcp_servers[wiki].env.EXTRA", "EXTRA: ${WIKI_EXTRA}", "EXTRA: literal-1"),
+    ("mcp_servers[wiki].env (line 12)", "EXTRA: ${WIKI_EXTRA}", "EXTRA: literal-1"),
     ("apis[orders].auth.token", "token: ${ORDERS_TOKEN}", "token: literal-1"),
     ("messengers[work].bot_token", "bot_token: ${SLACK_BOT}", "bot_token: literal-1"),
     ("messengers[work].app_token", "app_token: ${SLACK_APP}", "app_token: literal-1"),
@@ -597,13 +600,32 @@ def test_ac_001_2_value_that_cannot_be_a_limit_is_reported(tmp_path: Path, value
 
 @pytest.mark.ac("AC-001-2")
 def test_ac_001_2_alias_is_refused_with_its_line(tmp_path: Path) -> None:
-    text = VALID.replace("allowed_hosts: [pypi.org]", "allowed_hosts: &hosts [pypi.org]")
-
-    found = problems(tmp_path, text + "more_hosts: *hosts\n")
+    found = problems(tmp_path, VALID + "more_hosts: *hosts\n")
 
     assert len(found) == 1
     assert "alias" in found[0]
     assert "line 67" in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_anchor_is_refused_with_its_line(tmp_path: Path) -> None:
+    text = VALID.replace("allowed_hosts: [pypi.org]", "allowed_hosts: &hosts [pypi.org]")
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "anchor" in found[0]
+    assert "line 58" in found[0], found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_literal_that_looks_like_an_anchor_is_refused(tmp_path: Path) -> None:
+    found = problems(tmp_path, VALID.replace("token: ${WIKI_TOKEN}", "token: &literal-1"))
+
+    assert len(found) == 1
+    assert "line 10" in found[0], found
+    assert "environment variable" in found[0]
+    assert "literal-1" not in found[0]
 
 
 @pytest.mark.ac("AC-001-2")
@@ -741,7 +763,7 @@ def test_ac_001_3_unknown_key_that_does_not_look_like_a_setting_is_not_shown(
 
     found = problems(tmp_path, text)
 
-    assert any(entry.startswith("llm[main]:") and "unknown key" in entry for entry in found), found
+    assert any(e.startswith("llm[main] (line 7):") and "unknown key" in e for e in found), found
     assert all("Kx7" not in entry for entry in found)
 
 
@@ -942,7 +964,7 @@ def test_ac_001_2_a_file_with_very_many_problems_reports_the_first_ones(tmp_path
     found = problems(tmp_path, text)
 
     assert len(found) == 201
-    assert found[0].startswith("extra_0:")
+    assert found[0].startswith("file (line 67):")
     assert "4800 more" in found[-1]
 
 
@@ -968,3 +990,487 @@ def test_ac_001_2_text_that_cannot_be_printed_is_refused(tmp_path: Path) -> None
     assert len(found) == 1
     assert "line 3" in found[0], found
     assert found[0].encode("utf-8")
+
+
+def test_a_character_written_as_two_escapes_is_one_character(tmp_path: Path) -> None:
+    stop_sign = chr(92) + "ud83d" + chr(92) + "uded1"
+    text = VALID.replace("model: my-model", f'model: "{stop_sign}"')
+
+    config = load_config(write(tmp_path, text), env=ENV)
+
+    assert config.llm[0].model == chr(0x1F6D1)
+
+
+# Text after a comma (or on a following line) of a secret typed into the file, in a shape
+# YAML reads as "key: value". The key is a piece of the secret.
+PIECES_READ_AS_KEYS = [
+    (EXECUTOR_LINES, "  - {name: office-pc, token: zq9,kx7: ab}\n"),
+    (ENV_LINES, "    env: {EXTRA: Zq9,Kx7: ab}\n"),
+    (AUTH_LINES, "    auth: {type: basic, username: mindo, password: Zq9,kx7: ab}\n"),
+    (LLM_LINES, LLM_LINES.replace("${LLM_TOKEN}", "zq9\n    kx7: ab")),
+    (ENV_LINES, "    env:\n      EXTRA: zq9\n      kx7: ab\n"),
+    ("database_url: ${DB_URL}\n", "database_url: zq9\nkx7: ab\n"),
+    ("    app_token: ${SLACK_APP}\n", '    app_token:" Zq9: Kx7\n'),
+    ("    token: ${SHOP_TOKEN}\n", "    token:Zq9: Kx7\n"),
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("more", ["", "broken: [x\n"])
+@pytest.mark.parametrize(("block", "written"), PIECES_READ_AS_KEYS)
+def test_ac_001_3_piece_of_a_secret_read_as_a_key_is_never_shown(
+    tmp_path: Path, block: str, written: str, more: str
+) -> None:
+    assert VALID.count(block) == 1
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, VALID.replace(block, written) + more), env=ENV)
+
+    shown = every_trace_of(raised.value).lower()
+    assert "kx7" not in shown
+    assert "zq9" not in shown
+    assert "line " in shown
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("where", "old", "new", "meant"),
+    [
+        (
+            "messengers[work].bot-token",
+            "    kind: slack\n",
+            "    kind: slack\n    bot-token: x\n",
+            "bot_token",
+        ),
+        (
+            "mcp_servers[wiki].defaultClass",
+            "    default_class: read\n",
+            "    defaultClass: read\n",
+            "default_class",
+        ),
+        ("llm[main].tokn", "    model: my-model\n", "    model: my-model\n    tokn: x\n", "token"),
+    ],
+)
+def test_ac_001_2_mistyped_setting_is_named_with_the_one_meant(
+    tmp_path: Path, where: str, old: str, new: str, meant: str
+) -> None:
+    assert VALID.count(old) == 1
+
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    matching = [entry for entry in found if entry.startswith(f"{where}:")]
+    assert matching, found
+    assert meant in matching[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_secret_with_a_comma_inside_braces_says_to_use_a_variable(tmp_path: Path) -> None:
+    braced = "    auth: {type: basic, username: mindo, password: Zq9,Kx7}\n"
+
+    found = problems(tmp_path, VALID.replace(AUTH_LINES, braced))
+
+    assert len(found) == 1
+    assert "line 19" in found[0], found
+    assert "environment variable" in found[0]
+    assert "password" in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_unfinished_value_under_env_points_at_its_own_line(tmp_path: Path) -> None:
+    found = problems(tmp_path, VALID.replace("EXTRA: ${WIKI_EXTRA}", 'EXTRA: "literal-1'))
+
+    assert len(found) == 1
+    assert "quote opened on line 12" in found[0], found
+    assert "line 12 sets a secret" in found[0], found
+    assert "environment variable" in found[0]
+    assert "EXTRA" not in found[0]
+    assert "literal-1" not in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_setting_that_only_shares_a_name_with_a_secret_is_not_blamed(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("      delete_page: approval\n", "      token: read\n")
+    assert load_config(write(tmp_path, text), env=ENV).mcp_servers[0].tools == {"token": "read"}
+
+    found = problems(tmp_path, text + "broken: [x\n")
+
+    assert len(found) == 1
+    assert "line 15" not in found[0], found
+    assert "environment variable" not in found[0]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_unfinished_quote_is_reported_where_it_starts(tmp_path: Path) -> None:
+    found = problems(tmp_path, VALID.replace("model: my-model", 'model: "my-model'))
+
+    assert len(found) == 1
+    assert "(line 27)" in found[0], found
+    assert "quote opened on line 6" in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_mistake_inside_braces_over_many_lines_is_reported_at_its_line(
+    tmp_path: Path,
+) -> None:
+    found = problems(tmp_path, VALID + "limits: {\n  task_steps: 10\n  task_minutes: 5\n}\n")
+
+    assert len(found) == 1
+    assert "(line 69)" in found[0], found
+    assert "opens on line 67" in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("old", "new", "stopped", "opens"),
+    [
+        ("allowed_hosts: [pypi.org]", "allowed_hosts: [pypi.org", 59, 58),
+        ("allowed_hosts: [pypi.org]", "allowed_hosts: {pypi.org: 1", 59, 58),
+    ],
+)
+def test_ac_001_2_bracket_left_open_is_reported_with_the_line_it_opens_on(
+    tmp_path: Path, old: str, new: str, stopped: int, opens: int
+) -> None:
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    assert len(found) == 1
+    assert f"(line {stopped})" in found[0], found
+    assert f"opens on line {opens}" in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_bracket_left_open_at_the_end_points_at_a_line_that_exists(
+    tmp_path: Path,
+) -> None:
+    found = problems(tmp_path, VALID + "more: [x\n")
+
+    assert len(found) == 1
+    assert "(line 67)" in found[0], found
+    assert "line 68" not in found[0]
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    "harmless",
+    [
+        'model: "say \\"hi"',
+        "model: 'it''s'",
+        'model: my-model  # the "main one',
+        'model: "a model\n      over two lines"',
+    ],
+)
+def test_ac_001_2_valid_quotes_are_not_blamed_for_a_mistake_elsewhere(
+    tmp_path: Path, harmless: str
+) -> None:
+    text = VALID.replace("model: my-model", harmless)
+    load_config(write(tmp_path, text), env=ENV)
+
+    found = problems(tmp_path, text + "broken: [x\n")
+
+    assert len(found) == 1
+    assert "quote" not in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_quote_left_open_after_the_mistake_is_not_blamed(tmp_path: Path) -> None:
+    text = VALID.replace("model: my-model", "model: [my-model").replace(
+        "check: make test", 'check: "make test'
+    )
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "quote" not in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("written", ["@x", "*x", "[x", '"x', "x: y: z", "{a: 1, b}"])
+def test_ac_001_2_yaml_mistake_is_reported_in_mindos_words_only(
+    tmp_path: Path, written: str
+) -> None:
+    found = problems(tmp_path, VALID.replace("model: my-model", f"model: {written}"))
+
+    assert len(found) == 1
+    for library_wording in ("found", "expected", "while ", "scanning", "parsing", "token"):
+        assert library_wording not in found[0], found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_reference_in_braces_is_not_blamed_for_a_mistake_elsewhere(
+    tmp_path: Path,
+) -> None:
+    braced = (
+        '  - {name: main, url: "https://llm.example.com/v1", token: "${LLM_TOKEN}", model: m}\n'
+    )
+    text = VALID.replace(LLM_LINES, braced).replace(
+        EXECUTOR_LINES, "  - {name: office-pc, token: '${PC_TOKEN}'}\n"
+    )
+    load_config(write(tmp_path, text), env=ENV)
+
+    found = problems(tmp_path, text + "broken: [x\n")
+
+    assert len(found) == 1
+    assert "environment variable" not in found[0], found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_reference_without_quotes_inside_braces_says_to_quote_it(
+    tmp_path: Path,
+) -> None:
+    found = problems(
+        tmp_path, VALID.replace(EXECUTOR_LINES, "  - {name: office-pc, token: ${PC_TOKEN}}\n")
+    )
+
+    assert len(found) == 1
+    assert "line 65" in found[0], found
+    assert "in quotes" in found[0]
+    assert "something other than" not in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_literal_in_a_braced_list_item_says_to_use_a_variable(tmp_path: Path) -> None:
+    found = problems(
+        tmp_path, VALID.replace(EXECUTOR_LINES, "  - {name: office-pc, token: zq9,kx7}\n")
+    )
+
+    assert len(found) == 1
+    assert "line 65 sets token" in found[0], found
+    assert "environment variable" in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_the_nearest_literal_before_the_mistake_is_the_one_named(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("token: ${LLM_TOKEN}", "token: abc").replace(
+        "token: ${WIKI_TOKEN}", "token: *abc"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "line 10 sets token" in found[0], found
+    assert "line 5 sets" not in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_name_that_swallowed_the_next_line_is_not_shown(tmp_path: Path) -> None:
+    text = VALID.replace(EXECUTOR_LINES, "  - name: 'office-pc\n    token: Zq9Kx7'\n")
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, text), env=ENV)
+
+    shown = every_trace_of(raised.value)
+    assert "Zq9Kx7" not in shown
+    assert "executors[0]" in shown
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("where", "extra", "words"),
+    [
+        ("watches[shop-health].check.expct", "      expct: 1\n", "did you mean expect?"),
+        ("watches[shop-health].check (line 56)", "      Zq9-Kx7: 1\n", "has an unknown key"),
+        (
+            "watches[shop-health].check.url",
+            "      url: https://x.example.com\n",
+            "not a known key here",
+        ),
+    ],
+)
+def test_ac_001_2_unknown_key_of_a_tool_check_is_reported_at_the_check(
+    tmp_path: Path, where: str, extra: str, words: str
+) -> None:
+    check = TOOL_CHECK.format("mcp.wiki.search", "        contains: ok\n")
+
+    found = problems(tmp_path, VALID.replace(HTTP_CHECK, check + extra))
+
+    matching = [entry for entry in found if entry.startswith(f"{where}:")]
+    assert matching, found
+    assert words in matching[0]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_unknown_key_inside_braces_is_pointed_at_by_line_and_column(
+    tmp_path: Path,
+) -> None:
+    braced = (
+        "  - {name: main, url: https://llm.example.com/v1, "
+        'token: "${LLM_TOKEN}", model: m, retries: 3}\n'
+    )
+
+    found = problems(tmp_path, VALID.replace(LLM_LINES, braced))
+
+    assert found == ["llm[main] (line 3, column 84): has an unknown key"]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_a_very_long_line_does_not_slow_the_report_down(tmp_path: Path) -> None:
+    text = VALID + "broken: [x\n" + " " * 300_000 + "\n"
+
+    started = time.monotonic()
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(("mode", "needed"), [("web", "needs web"), ("desktop", "needs desktop")])
+def test_ac_001_2_screen_mode_needs_its_own_settings(
+    tmp_path: Path, mode: str, needed: str
+) -> None:
+    text = VALID.replace("    mode: api\n", f"    mode: {mode}\n").replace(
+        CONVERSATION, "      - id: C0000000001\n        screen_name: team-ops\n"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert any(e.startswith("messengers[work]:") and needed in e for e in found), found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_unknown_check_type_is_reported_without_repeating_it(tmp_path: Path) -> None:
+    found = problems(tmp_path, VALID.replace(HTTP_CHECK, "      type: ping-Zq9\n"))
+
+    assert any(entry.startswith("watches[shop-health].check:") for entry in found), found
+    assert all("Zq9" not in entry for entry in found)
+
+
+COMMAND_CHECK = "      type: command\n      run: make health\n"
+# The longest host name there can be: 253 characters, in parts of at most 63.
+LONGEST_HOST = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
+MORE_BROKEN_RULES = [
+    ("llm", "llm:\n" + LLM_LINES, "llm: []\n"),
+    (
+        "limits.daily_tokens_warn_percent",
+        "executors:\n",
+        "limits: {daily_tokens_warn_percent: true}\nexecutors:\n",
+    ),
+    ("limits.task_steps", "executors:\n", "limits: {task_steps: '50'}\nexecutors:\n"),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: true\n",
+    ),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: -5\n",
+    ),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: 99999\n",
+    ),
+    (
+        "watches[shop-health].check.max_seconds",
+        HTTP_CHECK,
+        HTTP_CHECK + "      max_seconds: true\n",
+    ),
+    (
+        "watches[shop-health].check.max_seconds",
+        HTTP_CHECK,
+        HTTP_CHECK + "      max_seconds: 3601\n",
+    ),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: [" + "a" * 254 + "]"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: [" + "a" * 64 + ".org]"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: ['pypi.org/simple']"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", f"allowed_hosts: [{LONGEST_HOST}a]"),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: 99\n",
+    ),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: 600\n",
+    ),
+    (
+        "watches[shop-health].check.expect_status",
+        HTTP_CHECK,
+        HTTP_CHECK + "      expect_status: '200'\n",
+    ),
+    (
+        "watches[shop-health].check.expect_exit",
+        HTTP_CHECK,
+        COMMAND_CHECK + "      expect_exit: true\n",
+    ),
+    (
+        "watches[shop-health].check.expect_exit",
+        HTTP_CHECK,
+        COMMAND_CHECK + "      expect_exit: -1\n",
+    ),
+    (
+        "watches[shop-health].check.expect_exit",
+        HTTP_CHECK,
+        COMMAND_CHECK + "      expect_exit: 256\n",
+    ),
+    (
+        "watches[shop-health].check.expect_exit",
+        HTTP_CHECK,
+        COMMAND_CHECK + "      expect_exit: '0'\n",
+    ),
+]
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(("where", "old", "new"), MORE_BROKEN_RULES)
+def test_ac_001_2_each_limit_and_range_is_enforced(
+    tmp_path: Path, where: str, old: str, new: str
+) -> None:
+    assert VALID.count(old) == 1, old
+
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    assert any(entry.startswith(f"{where}:") for entry in found), found
+
+
+def test_values_at_the_edge_of_their_range_load(tmp_path: Path) -> None:
+    hosts = f"[PyPI.org, my_registry, 10.0.0.5, '2001:db8::1', 한글.example, {LONGEST_HOST}]"
+    text = VALID.replace("allowed_hosts: [pypi.org]", f"allowed_hosts: {hosts}").replace(
+        HTTP_CHECK, HTTP_CHECK + "      max_seconds: 3600\n      expect_status: 599\n"
+    )
+
+    config = load_config(write(tmp_path, text), env=ENV)
+
+    assert config.allowed_hosts == [
+        "pypi.org",
+        "my_registry",
+        "10.0.0.5",
+        "2001:db8::1",
+        "한글.example",
+        LONGEST_HOST,
+    ]
+    assert config.watches[0].check.max_seconds == 3600
+    assert config.watches[0].check.expect_status == 599
+
+
+@pytest.mark.parametrize(("status", "exit_code"), [(100, 0), (599, 255)])
+def test_check_results_at_the_edge_of_their_range_load(
+    tmp_path: Path, status: int, exit_code: int
+) -> None:
+    http = VALID.replace(HTTP_CHECK, HTTP_CHECK + f"      expect_status: {status}\n")
+    command = VALID.replace(HTTP_CHECK, COMMAND_CHECK + f"      expect_exit: {exit_code}\n")
+
+    assert load_config(write(tmp_path, http), env=ENV).watches[0].check.expect_status == status
+    assert load_config(write(tmp_path, command), env=ENV).watches[0].check.expect_exit == exit_code
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_a_huge_file_is_refused_without_reading_all_of_it(tmp_path: Path) -> None:
+    path = tmp_path / "mindo.yaml"
+    with path.open("wb") as file:
+        file.truncate(200_000_000)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(ConfigError):
+            load_config(path, env=ENV)
+        _now, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert most < 20_000_000
