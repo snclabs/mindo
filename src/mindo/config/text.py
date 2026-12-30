@@ -256,12 +256,37 @@ def _is_secret_path(path: tuple[str, ...]) -> bool:
 
 
 def _is_literal(written: str) -> bool:
-    # A comma may follow a value written on its own line inside {...}.
-    written = written.strip().removesuffix(",").rstrip()
+    written = written.strip()
     if not written or written.startswith(("#", "|", ">")):
         # Nothing on this line, or text that starts on the next one: not known.
         return False
-    return not _REFERENCE_AS_WRITTEN.fullmatch(written)
+    # Inside {...} more may follow the value on its line: ", other: x}" or "}".
+    if written[0] in "\"'":
+        end = _closing_quote(written, written[0], 1)
+        value = written if end == -1 else written[: end + 1]
+    elif written.startswith("${"):
+        end = written.find("}")
+        value = written if end == -1 else written[: end + 1]
+    else:
+        value = written.removesuffix(",").rstrip()
+    return not _REFERENCE_AS_WRITTEN.fullmatch(value)
+
+
+def _closing_quote(text: str, quote: str, start: int = 0) -> int:
+    """Where the quote opened earlier closes in `text`, from `start` on; -1 when it does not."""
+    position = start
+    while position < len(text):
+        character = text[position]
+        if quote == '"' and character == "\\":
+            position += 2
+            continue
+        if character == quote:
+            if quote == "'" and text[position + 1 : position + 2] == "'":
+                position += 2  # '' inside single quotes is a quote character, not the end
+                continue
+            return position
+        position += 1
+    return -1
 
 
 def _key_lines(lines: list[str]) -> Iterator[tuple[int, int, str, str]]:
@@ -322,22 +347,29 @@ def _open_quote(lines: list[str], stopped: int | None) -> int | None:
             break
         written = written.strip()
         quote = written[:1]
-        if number <= closed_through or quote not in ('"', "'") or not _odd_quotes(written, quote):
+        if number <= closed_through or quote not in ('"', "'"):
+            continue
+        if _closing_quote(written, quote, 1) != -1:
             continue
         # The quote is open at the end of this line. A quoted value may run over several
-        # lines; it is a mistake when the next quote character is on a "key: value" line.
+        # lines; it is a mistake when it closes on a "key: value" line.
         closing = number + 1
-        while closing <= limit and not _odd_quotes(lines[closing - 1], quote):
+        while closing <= limit and _closing_quote(lines[closing - 1], quote) == -1:
             closing += 1
-        if closing > limit or _split(lines[closing - 1]) is not None:
+        if closing > limit or _is_key_line_closing(lines[closing - 1], quote):
             return number
         closed_through = closing
     return None
 
 
-def _odd_quotes(written: str, quote: str) -> bool:
-    escaped = written.count("\\" + quote) if quote == '"' else 0
-    return (written.count(quote) - escaped) % 2 == 1
+def _is_key_line_closing(line: str, quote: str) -> bool:
+    """Whether the line a quote closes on is itself a "key: value" line.
+
+    Either the line starts as one, or the closing quote is in fact the opening quote of
+    that line's own quoted key ("a key": value).
+    """
+    after = line[_closing_quote(line, quote) + 1 :]
+    return _split(line) is not None or ": " in after or after.rstrip().endswith(":")
 
 
 def _bare_reference_in_braces(line: str) -> bool:

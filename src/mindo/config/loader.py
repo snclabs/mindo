@@ -62,9 +62,10 @@ def _steps(
         elif isinstance(node, dict) and part in node:
             yield part, node, node[part]
             node, label_due = node[part], part in _CHOSEN_BY_TYPE
-        elif position == last and (isinstance(node, dict) or node is None):
-            yield part, node, None  # a required key that is missing
+        elif position == last and part in _SETTING_NAMES:
+            yield part, node, None  # a required setting that is missing
             node = None
+        # Anything else is a label for an alternative of a union: not a step.
 
 
 def _where(location: Sequence[int | str], document: Document) -> str:
@@ -94,16 +95,36 @@ def _node_at(location: Sequence[int | str], document: Document) -> Any:
     return node
 
 
-def _edits_apart(one: str, other: str, most: int) -> bool:
-    """Whether two words are at most `most` single-character edits apart."""
-    if abs(len(one) - len(other)) > most:
-        return False
-    row = list(range(len(other) + 1))
+def _edits(one: str, other: str) -> int:
+    """How many slips of the hand apart two words are.
+
+    A slip is a character left out, added or replaced, or two neighbours swapped.
+    """
+    rows = [list(range(len(other) + 1))]
     for i, a in enumerate(one, start=1):
-        previous, row[0] = row[0], i
+        row = [i]
         for j, b in enumerate(other, start=1):
-            previous, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, previous + (a != b))
-    return row[-1] <= most
+            cost = min(rows[-1][j] + 1, row[j - 1] + 1, rows[-1][j - 1] + (a != b))
+            if i > 1 and j > 1 and a == other[j - 2] and one[i - 2] == b:
+                cost = min(cost, rows[-2][j - 2] + 1)
+            row.append(cost)
+        rows.append(row)
+    return rows[-1][-1]
+
+
+def _setting_meant(key: str) -> str | None:
+    """The setting a mistyped key most likely stands for, or None when none is near."""
+    if len(key) < 3 or not _WORD.fullmatch(key):
+        return None
+    allowed = 1 if len(key) <= 4 else 2
+    near = [
+        (edits, abs(len(name) - len(key)), name)
+        for name in _SETTING_NAMES
+        if abs(len(name) - len(key)) <= allowed and (edits := _edits(key, name)) <= allowed
+    ]
+    # The fewest slips first, then a word of the same length (a swap or a wrong letter is
+    # a likelier slip than a letter left out).
+    return min(near)[2] if near else None
 
 
 def _unknown_key(location: Sequence[int | str], document: Document) -> Problem:
@@ -112,10 +133,9 @@ def _unknown_key(location: Sequence[int | str], document: Document) -> Problem:
     named = f"{parent}.{key}" if parent != "file" else key
     if key in _SETTING_NAMES:
         return Problem(named, "is not a known key here")
-    if _WORD.fullmatch(key):
-        meant = sorted(name for name in _SETTING_NAMES if _edits_apart(key, name, 2))
-        if meant:
-            return Problem(named, f"is not a known key; did you mean {meant[0]}?")
+    meant = _setting_meant(key)
+    if meant is not None:
+        return Problem(named, f"is not a known key; did you mean {meant}?")
     # Not a setting name nor a slip of one. It may be a piece of a value that YAML took
     # for a key, so it is pointed at and not repeated.
     place = document.place_of(_node_at(location[:-1], document), key)
@@ -144,8 +164,13 @@ def _named(kind: str, text: str) -> str:
     return f"{kind} {text}" if _PLAIN.fullmatch(text) else f"the {kind} it names"
 
 
+def _item(group: str, index: int, name: str) -> str:
+    """ "llm[main]", or "llm[0]" when the name is not one plain word."""
+    return f"{group}[{name if _PLAIN.fullmatch(name) else index}]"
+
+
 def _reference_problems(config: Config) -> list[Problem]:
-    """Problems between items. Item names here are plain words: the shape check saw to it."""
+    """Problems between items: names used twice, and references to items that are not there."""
     problems: list[Problem] = []
 
     def refuse(where: str, message: str) -> None:
@@ -163,9 +188,9 @@ def _reference_problems(config: Config) -> list[Problem]:
     }
     for group, items in groups.items():
         seen: set[str] = set()
-        for item in items:
+        for index, item in enumerate(items):
             if item.name in seen:
-                refuse(f"{group}[{item.name}].name", "is used by more than one item")
+                refuse(f"{_item(group, index, item.name)}.name", "is used by more than one item")
             seen.add(item.name)
 
     messengers = {messenger.name: messenger for messenger in config.messengers}
@@ -179,41 +204,44 @@ def _reference_problems(config: Config) -> list[Problem]:
 
     def target_problem(target: Target) -> str | None:
         if target.messenger not in messengers:
-            return f"messenger {target.messenger} is not registered"
+            return f"{_named('messenger', target.messenger)} is not registered"
         if target.conversation not in conversations[target.messenger]:
             named = _named("conversation", target.conversation)
-            return f"{named} is not registered in {target.messenger}"
+            return f"{named} is not registered in that messenger"
         return None
 
-    for messenger in config.messengers:
-        where = f"messengers[{messenger.name}]"
+    for position, messenger in enumerate(config.messengers):
+        where = _item("messengers", position, messenger.name)
         for mode in ("web", "desktop"):
             setting = getattr(messenger, mode)
             if setting is not None and setting.executor not in executors:
-                refuse(f"{where}.{mode}.executor", f"executor {setting.executor} is not registered")
+                named = _named("executor", setting.executor)
+                refuse(f"{where}.{mode}.executor", f"{named} is not registered")
         for index, conversation in enumerate(messenger.conversations):
             if conversation.approver is not None and conversation.approver not in approvers:
+                named = _named("person", conversation.approver)
                 refuse(
                     f"{where}.conversations[{index}].approver",
-                    f"{conversation.approver} is not a registered person with the approver role",
+                    f"{named} is not registered with the approver role",
                 )
 
-    for person in config.people:
+    for position, person in enumerate(config.people):
+        where = _item("people", position, person.name)
         for key in ("ids", "display_names"):
             for messenger_name in getattr(person, key):
                 if messenger_name not in messengers:
                     shown = messenger_name if _PLAIN.fullmatch(messenger_name) else "an entry"
                     refuse(
-                        f"people[{person.name}].{key}.{shown}",
+                        f"{where}.{key}.{shown}",
                         f"{_named('messenger', messenger_name)} is not registered",
                     )
 
-    for person in config.people:
+    for position, person in enumerate(config.people):
         by_id = any(m in messengers and messengers[m].uses_api() for m in person.ids)
         by_name = any(m in messengers and messengers[m].uses_screen() for m in person.display_names)
         if messengers and not by_id and not by_name:
             refuse(
-                f"people[{person.name}]",
+                _item("people", position, person.name),
                 "nobody could be recognised as this person: needs an id on a messenger that uses "
                 "the api mode, or a display name on one that uses web or desktop",
             )
@@ -232,8 +260,8 @@ def _reference_problems(config: Config) -> list[Problem]:
             return f"{_named(parts[0], parts[1])} is not registered"
         return None
 
-    for watch in config.watches:
-        where = f"watches[{watch.name}]"
+    for position, watch in enumerate(config.watches):
+        where = _item("watches", position, watch.name)
         if message := target_problem(watch.report_to):
             refuse(f"{where}.report_to", message)
         if watch.check.type == "tool" and (message := tool_problem(watch.check.tool)):
@@ -241,7 +269,8 @@ def _reference_problems(config: Config) -> list[Problem]:
         for index, fix in enumerate(watch.allowed_fixes):
             resource = getattr(fix, "resource", None)
             if resource is not None and resource not in resources:
-                refuse(f"{where}.allowed_fixes[{index}].resource", f"{resource} is not registered")
+                named = _named("resource", resource)
+                refuse(f"{where}.allowed_fixes[{index}].resource", f"{named} is not registered")
             tool = getattr(fix, "tool", None)
             if tool is not None and (message := tool_problem(tool)):
                 refuse(f"{where}.allowed_fixes[{index}].tool", message)

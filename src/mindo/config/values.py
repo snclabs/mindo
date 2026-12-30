@@ -11,6 +11,7 @@ from pydantic_core import PydanticCustomError
 
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DURATION = re.compile(r"(\d{1,12})([smhdy])")
+_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # A label of a host name: letters of any script, digits, "_" and, inside, "-".
 _HOST_LABEL = r"\w(?:[\w-]{0,61}\w)?"
 _HOST_NAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
@@ -120,5 +121,27 @@ def _host_name(value: str) -> str:
 
 SecretValue = Annotated[Secret, PlainValidator(_resolve_secret)]
 Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
+
+
+def _item_name(value: str) -> str:
+    # A quote left open on the name's line runs the next lines into the name; those
+    # lines are "key: value", so a name with a colon is refused.
+    plain = value.isprintable() and ":" not in value and value == value.strip()
+    if not 1 <= len(value) <= 60 or not plain:
+        raise PydanticCustomError(
+            "item_name",
+            "must be a name of at most 60 characters on one line, without a colon",
+        )
+    return value
+
+
+def _repository(value: str) -> str:
+    if not _REPOSITORY.fullmatch(value):
+        raise PydanticCustomError("repository", "must look like owner/name")
+    return value
+
+
 WebAddress = Annotated[str, AfterValidator(_web_address)]
 HostName = Annotated[str, AfterValidator(_host_name)]
+ItemName = Annotated[str, AfterValidator(_item_name)]
+Repository = Annotated[str, AfterValidator(_repository)]

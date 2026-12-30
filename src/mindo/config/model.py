@@ -13,7 +13,15 @@ from pydantic import (
     model_validator,
 )
 
-from mindo.config.values import Duration, HostName, SecretValue, WebAddress, duration_seconds
+from mindo.config.values import (
+    Duration,
+    HostName,
+    ItemName,
+    Repository,
+    SecretValue,
+    WebAddress,
+    duration_seconds,
+)
 
 MAX_RECORD_RETENTION = timedelta(days=3 * 365)
 
@@ -27,8 +35,6 @@ def _number_as_text(value: Any) -> Any:
 
 ActionClass = Literal["read", "write", "approval", "forbidden"]
 Name = Annotated[str, Field(min_length=1)]
-# The name of a registered item, and a reference to one: a single plain word.
-ItemName = Annotated[str, Field(pattern=r"^[\w.-]{1,60}$")]
 IdText = Annotated[str, BeforeValidator(_number_as_text), Field(min_length=1)]
 Count = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
 
@@ -212,7 +218,7 @@ class Person(Strict):
 class Resource(Strict):
     name: ItemName
     kind: Literal["github"] = "github"
-    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+    repo: Repository
     token: SecretValue
     default_branch: Name = "main"
     check: Name

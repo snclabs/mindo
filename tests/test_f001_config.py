@@ -1550,8 +1550,10 @@ def test_ac_001_3_secret_swallowed_by_a_quote_left_open_is_never_shown(
 @pytest.mark.parametrize(
     ("where", "old", "new"),
     [
-        ("llm[0].name", "  - name: main\n", "  - name: two words\n"),
         ("llm[0].name", "  - name: main\n", "  - name: 'a: b'\n"),
+        ("llm[0].name", "  - name: main\n", "  - name: " + "n" * 61 + "\n"),
+        ("llm[0].name", "  - name: main\n", "  - name: ' main'\n"),
+        ("resources[shop].repo", "    repo: example-org/shop\n", "    repo: example-org\n"),
         (
             "mcp_servers[wiki].url",
             "    url: https://mcp.example.com/mcp\n",
@@ -1564,14 +1566,104 @@ def test_ac_001_3_secret_swallowed_by_a_quote_left_open_is_never_shown(
         ),
     ],
 )
-def test_ac_001_2_names_and_addresses_are_one_word(
+def test_ac_001_2_names_and_addresses_have_a_shape(
     tmp_path: Path, where: str, old: str, new: str
 ) -> None:
     assert VALID.count(old) == 1
 
     found = problems(tmp_path, VALID.replace(old, new))
 
-    assert any(entry.startswith(f"{where}:") for entry in found), found
+    matching = [entry for entry in found if entry.startswith(f"{where}:")]
+    assert matching, found
+    assert "pattern" not in matching[0]
+    assert "^" not in matching[0]
+
+
+def test_a_name_may_be_several_words(tmp_path: Path) -> None:
+    text = (
+        VALID.replace("  - name: requester-1\n", "  - name: 김 대리\n")
+        .replace("  - name: main\n", "  - name: Main LLM\n")
+        .replace("  - name: office-pc\n", "  - name: O'Brien's PC\n")
+        .replace(
+            CONVERSATION,
+            CONVERSATION
+            + "      - id: D0000000001\n        kind: one_to_one\n        approver: 김 대리\n",
+        )
+    )
+
+    config = load_config(write(tmp_path, text), env=ENV)
+
+    assert config.people[0].name == "김 대리"
+    assert config.messengers[0].conversations[1].approver == "김 대리"
+    assert config.executors[0].name == "O'Brien's PC"
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_item_with_a_name_of_several_words_is_shown_by_its_position(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("  - name: requester-1\n", "  - name: Jane Doe\n").replace(
+        "    ids:\n      work: U0000000001\n", ""
+    )
+
+    found = problems(tmp_path, text)
+
+    assert any(entry.startswith("people[0]:") for entry in found), found
+    assert all("Jane" not in entry for entry in found)
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("where", "old", "new", "meant"),
+    [
+        ("llm[main].toke", "    model: my-model\n", "    model: my-model\n    toke: x\n", "token"),
+        ("llm[main].nam", "    model: my-model\n", "    model: my-model\n    nam: x\n", "name"),
+        ("messengers[work].knd", "    kind: slack\n", "    kind: slack\n    knd: x\n", "kind"),
+        ("executers", "executors:\n", "executers: []\nexecutors:\n", "executors"),
+        (
+            "llm[main].visio",
+            "    model: my-model\n",
+            "    model: my-model\n    visio: x\n",
+            "vision",
+        ),
+        (
+            "watches[shop-health].allowed_fixes[0].resorce",
+            "      - resource: shop\n",
+            "      - resorce: shop\n",
+            "resource",
+        ),
+    ],
+)
+def test_ac_001_2_mistyped_setting_gets_the_nearest_setting_as_a_suggestion(
+    tmp_path: Path, where: str, old: str, new: str, meant: str
+) -> None:
+    assert VALID.count(old) == 1
+
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    matching = [entry for entry in found if entry.startswith(f"{where}:")]
+    assert matching, found
+    assert matching[0].endswith(f"did you mean {meant}?"), matching
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("key", ["x", "ab", "zzz", "q9"])
+def test_ac_001_2_very_short_unknown_key_gets_no_guess(tmp_path: Path, key: str) -> None:
+    text = VALID.replace("    model: my-model\n", f"    model: my-model\n    {key}: 1\n")
+
+    found = problems(tmp_path, text)
+
+    assert found == ["llm[main] (line 7): has an unknown key"]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_place_of_a_problem_has_no_made_up_step(tmp_path: Path) -> None:
+    text = VALID.replace("      delete_page: approval\n", "      delete_page: {class: aproval}\n")
+
+    found = problems(tmp_path, text)
+
+    assert any(e.startswith("mcp_servers[wiki].tools[line 15].class:") for e in found), found
+    assert all("an entry" not in entry for entry in found), found
 
 
 @pytest.mark.ac("AC-001-2")
@@ -1683,7 +1775,7 @@ def test_ac_001_3_the_literal_on_the_line_of_the_open_quote_is_the_one_named(
 def test_ac_001_2_a_problem_that_is_not_about_yaml_gets_no_guess_about_secrets(
     tmp_path: Path,
 ) -> None:
-    text = VALID.replace("token: ${WIKI_TOKEN}", "token: xyz").replace(
+    text = VALID.replace("token: ${LLM_TOKEN}", "token: xyz").replace(
         "    model: my-model\n", "    model: my-model\n    model: other\n"
     )
 
@@ -1692,3 +1784,97 @@ def test_ac_001_2_a_problem_that_is_not_about_yaml_gets_no_guess_about_secrets(
     assert len(found) == 1
     assert "twice" in found[0]
     assert "environment variable" not in found[0]
+
+
+RICH = (
+    VALID.replace("    mode: api\n", "")
+    .replace(
+        "    conversations:\n",
+        WEB.format("office-pc")
+        + "    desktop:\n      executor: office-pc\n      profile: ./work-desktop.yaml\n"
+        + "    conversations:\n",
+    )
+    .replace(
+        CONVERSATION,
+        "      - id: C0000000001\n        screen_name: team-ops\n        report: true\n"
+        "      - id: D0000000001\n        screen_name: Requester One\n        kind: one_to_one\n"
+        "        approver: requester-1\n",
+    )
+)
+# Every line that holds an item's name or names another item.
+NAME_LINES = [
+    "  - name: main\n",
+    "  - name: wiki\n",
+    "  - name: orders\n",
+    "  - name: work\n",
+    "      executor: office-pc\n      url: https://chat.example.com\n",
+    "      executor: office-pc\n      profile: ./work-desktop.yaml\n",
+    "        approver: requester-1\n",
+    "  - name: requester-1\n",
+    "  - name: shop\n",
+    "  - name: shop-health\n",
+    "      messenger: work\n",
+    "      - resource: shop\n",
+]
+
+
+def test_the_fuller_valid_file_loads(tmp_path: Path) -> None:
+    config = load_config(write(tmp_path, RICH), env=ENV)
+
+    assert config.messengers[0].desktop is not None
+    assert config.messengers[0].conversations[1].approver == "requester-1"
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("name_line", NAME_LINES)
+def test_ac_001_3_name_that_swallowed_a_secret_is_refused_and_never_shown(
+    tmp_path: Path, name_line: str
+) -> None:
+    assert RICH.count(name_line) == 1
+    first, rest = name_line.split("\n", 1)
+    key, value = first.split(": ", 1)
+    opened = f"{key}: '{value}\n{rest}"
+    text = RICH.replace(name_line, opened).replace(WEBHOOK_LINE, "emergency_webhook: Zq9Kx7'\n")
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, text), env=ENV)
+
+    assert "Zq9Kx7" not in every_trace_of(raised.value)
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_executors_name_that_swallowed_its_token_is_never_shown(tmp_path: Path) -> None:
+    text = RICH.replace("  - name: office-pc\n", "  - name: 'office-pc\n").replace(
+        "    token: ${PC_TOKEN}\n", "    token: Zq9Kx7'\n"
+    )
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, text), env=ENV)
+
+    assert "Zq9Kx7" not in every_trace_of(raised.value)
+
+
+MORE_HARMLESS = [
+    "  - {\n      name: main,\n      url: https://llm.example.com/v1,\n"
+    '      model: my-model,\n      token: "${LLM_TOKEN}"}\n',
+    "  - {\n      name: main,\n      url: https://llm.example.com/v1,\n"
+    '      token: "${LLM_TOKEN}", model: my-model}\n',
+    LLM_LINES.replace("model: my-model", "model: 'x'  # don't"),
+    LLM_LINES.replace("model: my-model", 'model: "C:\\\\models\\\\"'),
+    LLM_LINES.replace("model: my-model", "model: 'it''s'  # say \"hi"),
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("written", MORE_HARMLESS)
+def test_ac_001_3_more_valid_lines_are_not_blamed_for_a_mistake_elsewhere(
+    tmp_path: Path, written: str
+) -> None:
+    text = VALID.replace(LLM_LINES, written)
+    load_config(write(tmp_path, text), env=ENV)
+
+    found = problems(tmp_path, text + "broken: [x\n")
+
+    assert len(found) == 1
+    assert "sets" not in found[0], found
+    assert "quote" not in found[0], found
