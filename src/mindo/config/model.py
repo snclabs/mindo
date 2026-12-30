@@ -1,5 +1,6 @@
 """The shape of the configuration file."""
 
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -18,6 +19,7 @@ from mindo.config.values import (
     HostName,
     ItemName,
     Repository,
+    Secret,
     SecretValue,
     WebAddress,
     duration_seconds,
@@ -353,6 +355,21 @@ class Phrases(Strict):
     status: list[str] = Field(default_factory=lambda: ["상태", "진행 상황", "status"])
 
 
+def _secrets_in(value: object) -> Iterator[Secret]:
+    # Goes through every setting, so a secret setting added later is found without a list.
+    if isinstance(value, Secret):
+        yield value
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            yield from _secrets_in(getattr(value, name))
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _secrets_in(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from _secrets_in(item)
+
+
 class Config(Strict):
     database_url: SecretValue
     llm: Annotated[list[Llm], Field(min_length=1)]
@@ -370,6 +387,10 @@ class Config(Strict):
     executor_hub: ExecutorHub | None = None
     executors: list[Executor] = Field(default_factory=list)
     phrases: Phrases = Field(default_factory=Phrases)
+
+    def secret_values(self) -> frozenset[str]:
+        """Every secret this configuration holds, to hide them in whatever leaves the process."""
+        return frozenset(secret.reveal() for secret in _secrets_in(self))
 
 
 def setting_names() -> frozenset[str]:

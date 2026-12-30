@@ -1,15 +1,657 @@
 """Secret redaction and file permissions."""
 
+import base64
+import html
+import io
+import json
+import logging
+import os
+import random
+import re
+import stat
+import string
+import sys
+import threading
+import time
+import warnings
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from urllib.parse import quote, quote_plus
+from xml.sax.saxutils import escape, quoteattr
+
 import pytest
 
-pytestmark = pytest.mark.skeleton
+from mindo.config import load_config
+from mindo.config.model import Strict
+from mindo.files import FileRefused, open_private, private_dir, write_private
+from mindo.logs import RedactingFormatter, setup_logging
+from mindo.redact import MASK, Redactor
+
+FIRST = "Zq9Kx7Lm2Pw4"
+SECOND = "Ab3Cd5Ef7Gh9"
+# Every kind of character an encoder treats in its own way.
+AWKWARD = 'p@ss/w+rd "1"=\\x&<y>\'z~%41 é키😀\t!'
+DATABASE = "postgresql://mindo:db-pass%40word-1@db.internal:5432/mindo?sslmode=require"
+WEBHOOK = "https://hooks.example.com/services/T000/B000/Zq9Kx7Lm2Pw4"
+PEM_LINES = ["MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"]
+PEM = "\n".join(["-----BEGIN PRIVATE KEY-----", *PEM_LINES, "-----END PRIVATE KEY-----", ""])
 
 
 @pytest.mark.ac("AC-014-1")
-def test_ac_014_1() -> None:
-    pytest.fail("not built yet")
+def test_ac_014_1_secret_in_text_is_masked() -> None:
+    redactor = Redactor([FIRST, SECOND])
+
+    shown = redactor.text(f"first {FIRST}, second {SECOND}, first again {FIRST}.")
+
+    assert shown == "first ***, second ***, first again ***."
+    assert MASK == "***"
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("secrets", [[], [""], ["", "  ", "\n"]])
+def test_ac_014_1_nothing_registered_leaves_text_alone(secrets: list[str]) -> None:
+    redactor = Redactor(secrets)
+
+    assert redactor.text("nothing to hide here") == "nothing to hide here"
+    assert redactor.text("") == ""
+    assert redactor.data({"a": ["b", 1]}) == {"a": ["b", 1]}
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_secret_in_nested_data_is_masked() -> None:
+    redactor = Redactor([FIRST, "12345678"])
+    record = {
+        "messages": [{"role": "user", "content": f"use {FIRST} now"}, ("tool", [FIRST])],
+        f"key {FIRST}": b"raw " + FIRST.encode(),
+        "numbers": [12345678, 7, 1.5, True, None],
+        "set": {FIRST},
+    }
+
+    shown = redactor.data(record)
+
+    assert shown == {
+        "messages": [{"role": "user", "content": "use *** now"}, ("tool", ["***"])],
+        "key ***": b"raw ***",
+        "numbers": ["***", 7, 1.5, True, None],
+        "set": {"***"},
+    }
+    assert record["messages"][0] == {"role": "user", "content": f"use {FIRST} now"}
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_data_nested_without_end_is_cut_not_shown() -> None:
+    deep: object = FIRST
+    for _ in range(5000):
+        deep = [deep]
+
+    shown = Redactor([FIRST]).data(deep)
+
+    levels = 0
+    while isinstance(shown, list):
+        shown = shown[0]
+        levels += 1
+    assert levels <= 200
+    assert FIRST not in str(shown)
+
+
+OVERLAPS = [
+    ("one starts the other", ["abcdefgh", "abcdefghijkl"], "see abcdefghijkl end", "see *** end"),
+    ("one runs into the other", ["xxabcd", "abcdefgh"], "see xxabcdefgh end", "see *** end"),
+    ("one runs into itself", ["abab"], "see ababab end", "see *** end"),
+    ("side by side", ["abcd", "efgh"], "see abcdefgh end", "see *** end"),
+    ("one inside the other", ["bcd", "abcdefgh"], "see abcdefgh, bcd end", "see ***, *** end"),
+]
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize(
+    ("secrets", "text", "expected"),
+    [case[1:] for case in OVERLAPS],
+    ids=[case[0] for case in OVERLAPS],
+)
+def test_ac_014_1_overlapping_secrets_leave_no_remainder(
+    secrets: list[str], text: str, expected: str
+) -> None:
+    assert Redactor(secrets).text(text) == expected
+    assert Redactor(reversed(secrets)).text(text) == expected
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_parts_of_an_address_are_secrets_too() -> None:
+    redactor = Redactor([DATABASE, WEBHOOK])
+
+    assert redactor.text(f"cannot connect to {DATABASE} now") == "cannot connect to *** now"
+    assert redactor.text("password db-pass%40word-1 refused") == "password *** refused"
+    assert redactor.text("password db-pass@word-1 refused") == "password *** refused"
+    assert redactor.text("POST /services/T000/B000/Zq9Kx7Lm2Pw4 HTTP/1.1") == "POST *** HTTP/1.1"
+    assert redactor.text("GET /mindo?sslmode=require") == "GET ***"
+    # The host is named like the scheme: what follows the host is still found.
+    assert Redactor(["db://db/Zq9Kx7Lm2Pw4"]).text("GET /Zq9Kx7Lm2Pw4 failed") == "GET *** failed"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_short_part_of_an_address_is_not_masked_everywhere() -> None:
+    address = "postgresql://mindo:mindo@db/mindo"
+    redactor = Redactor([address])
+
+    assert redactor.text(f"user mindo on {address}") == "user mindo on ***"
+
+
+def packed(data: bytes, style: str) -> str:
+    if style.startswith("url-safe"):
+        text = base64.urlsafe_b64encode(data).decode()
+    else:
+        text = base64.b64encode(data).decode()
+    return text.rstrip("=") if style.endswith("no padding") else text
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("style", ["standard", "url-safe", "standard, no padding"])
+@pytest.mark.parametrize("before", [b"", b"u", b"us", b"mindo:", b"\xfb\xff\xfe"])
+@pytest.mark.parametrize("after", [b"", b"x", b"xy", b"@host", b"\xfb\xff"])
+def test_ac_014_1_base64_shows_nothing_of_the_secret(
+    style: str, before: bytes, after: bytes
+) -> None:
+    shown = []
+    for secret in ("Zq9Kx7?m2Pw4>>", "Ab3Cd5?f7Gh9>>"):
+        header = "Authorization: Basic " + packed(before + secret.encode() + after, style)
+        shown.append(Redactor([secret]).text(header + " (sent)"))
+
+    # What is left is the same for two different secrets: no bit of either is in it.
+    assert shown[0] == shown[1]
+    assert shown[0].startswith("Authorization: Basic ")
+    assert shown[0].endswith(" (sent)")
+    assert MASK in shown[0]
+
+
+def lower_hex(text: str) -> str:
+    return re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), text)
+
+
+def markup_escaped(text: str) -> str:
+    # Some JSON writers escape what could end a script element in a web page.
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+ENCODERS: dict[str, Callable[[str], str]] = {
+    "as it is": lambda text: text,
+    "percent, nothing safe": lambda text: quote(text, safe=""),
+    "percent, slash safe": quote,
+    "percent, plus for space": quote_plus,
+    "percent, lower case": lambda text: lower_hex(quote(text, safe="")),
+    "percent, as a script's component": lambda text: quote(text, safe="!~*'()"),
+    "percent, as a script's address": lambda text: quote(text, safe=";/?:@&=+$,#!~*'()"),
+    "percent, as a form": lambda text: quote_plus(text, safe="*").replace("~", "%7E"),
+    "json": lambda text: json.dumps(text)[1:-1],
+    "json, other scripts kept": lambda text: json.dumps(text, ensure_ascii=False)[1:-1],
+    "json, slashes escaped": lambda text: json.dumps(text)[1:-1].replace("/", "\\/"),
+    "json, markup escaped": lambda text: markup_escaped(json.dumps(text, ensure_ascii=False)[1:-1]),
+    "repr": lambda text: repr(text)[1:-1],
+    "ascii": lambda text: ascii(text)[1:-1],
+    "repr of bytes": lambda text: repr(text.encode())[2:-1],
+    "xml text": escape,
+    "xml attribute": lambda text: quoteattr(text)[1:-1],
+    "html": html.escape,
+    "xml, numbered": lambda text: escape(text).encode("ascii", "xmlcharrefreplace").decode(),
+    "base64": lambda text: base64.b64encode(text.encode()).decode(),
+    "base64, url-safe": lambda text: base64.urlsafe_b64encode(text.encode()).decode(),
+    "json of json": lambda text: json.dumps(json.dumps(text)[1:-1])[1:-1],
+    "percent of percent": lambda text: quote(quote(text, safe=""), safe=""),
+    "json of percent": lambda text: json.dumps(quote(text))[1:-1].replace("/", "\\/"),
+    "percent of base64": lambda text: quote(base64.b64encode(text.encode()).decode(), safe=""),
+}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("encoder", ENCODERS)
+@pytest.mark.parametrize("secret", [AWKWARD, DATABASE, WEBHOOK, PEM, "a/b+c=d e?f&g"])
+def test_ac_014_1_encoded_secret_is_masked(encoder: str, secret: str) -> None:
+    written = ENCODERS[encoder](secret)
+
+    shown = Redactor([secret]).text(f"begin {written} end")
+
+    assert shown == "begin *** end"
+
+
+def some_secret(rng: random.Random) -> str:
+    plain = string.ascii_letters + string.digits
+    alphabet = plain * 2 + string.punctuation * 2 + " é키😀\n\t"
+    return "".join(rng.choice(alphabet) for _ in range(rng.randint(8, 24)))
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("encoder", ENCODERS)
+def test_ac_014_1_any_secret_is_masked_however_it_is_written(encoder: str) -> None:
+    rng = random.Random(encoder)
+
+    for _ in range(150):
+        secret = some_secret(rng)
+        written = ENCODERS[encoder](secret)
+        shown = Redactor([secret, SECOND]).text(f"begin {written} end")
+        assert shown == "begin *** end", (secret, written)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_each_line_of_a_secret_of_several_lines_is_masked() -> None:
+    redactor = Redactor([PEM])
+
+    assert redactor.text(PEM) == MASK
+    assert redactor.text(json.dumps({"key": PEM})) == '{"key": "***"}'
+    reflowed = f"  {PEM_LINES[0]}\r\n  {PEM_LINES[1]}\r\n"
+    assert redactor.text(reflowed) == "  ***\r\n  ***\r\n"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_secret_that_is_not_text_is_masked() -> None:
+    raw = b"\xff\xfekey-\x80\x81-material"
+    secret = raw.decode("utf-8", "surrogateescape")
+    redactor = Redactor([secret])
+
+    assert redactor.text(f"got {secret}!") == "got ***!"
+    assert redactor.text("got " + base64.b64encode(raw).decode() + "!") == "got ***!"
+    assert redactor.text("got " + quote(raw) + "!") == "got ***!"
+    assert redactor.data(b"got " + raw + b"!") == b"got ***!"
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("half", [chr(0xD83D), chr(0xDE00), chr(0xDB47) + chr(0xDCFF)])
+def test_ac_014_1_secret_with_half_a_character_pair_is_masked(half: str) -> None:
+    secret = f"key-{half}-material"
+    redactor = Redactor([secret])
+
+    assert redactor.text(f"got {secret}!") == "got ***!"
+    assert redactor.text("got " + json.dumps(secret) + "!") == 'got "***"!'
+    assert redactor.data({"k": [secret]}) == {"k": ["***"]}
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_redactor_does_not_show_its_secrets() -> None:
+    redactor = Redactor([FIRST, AWKWARD])
+
+    assert FIRST not in repr(redactor)
+    assert FIRST not in str(redactor)
+    assert "2" in repr(redactor)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_long_and_hostile_text_takes_little_time() -> None:
+    rng = random.Random(7)
+    redactor = Redactor([*(some_secret(rng) for _ in range(40)), AWKWARD, DATABASE, PEM, "\\" * 30])
+    almost = json.dumps(AWKWARD)[1:-2]
+    texts = [
+        "the quick brown fox %41 \\n &amp; jumps over " * 50_000,
+        "\\" * 300_000 + "p@ss",
+        "%25" * 100_000 + "p@ss",
+        "&#x26;amp;" * 50_000,
+        AWKWARD[:-1] * 20_000,
+        almost * 20_000,
+        "a" * 1_000_000,
+    ]
+
+    started = time.perf_counter()
+    for text in texts:
+        redactor.text(text)
+
+    assert time.perf_counter() - started < 10
+    assert redactor.text(texts[0]) == texts[0]
+    assert AWKWARD not in redactor.text(texts[0] + AWKWARD)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_very_long_secret_is_masked_without_a_long_wait() -> None:
+    raw = random.Random(7).randbytes(6_000)
+    secret = raw.decode("utf-8", "surrogateescape")
+
+    started = time.perf_counter()
+    redactor = Redactor([secret, FIRST])
+    assert redactor.text(f"an ordinary line with {FIRST}") == "an ordinary line with ***"
+    assert time.perf_counter() - started < 1
+
+    assert redactor.text(f"got {secret}!") == "got ***!"
+    assert redactor.text("got " + json.dumps(secret) + "!") == 'got "***"!'
+    assert redactor.text("got " + base64.b64encode(b"key=" + raw).decode() + "!") == "got a2V5P***!"
+    assert time.perf_counter() - started < 20
+
+
+@pytest.fixture
+def log() -> tuple[logging.Logger, io.StringIO]:
+    out = io.StringIO()
+    handler = logging.StreamHandler(out)
+    handler.setFormatter(
+        RedactingFormatter(Redactor([FIRST]), "%(levelname)s %(name)s %(message)s")
+    )
+    # A logger of its own, outside the tree: the test runner adds its handlers to every
+    # logger in the tree, and those fail the test on a broken log call before ours is read.
+    logger = logging.Logger("mindo.test.redact", logging.DEBUG)
+    logger.addHandler(handler)
+    return logger, out
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_log_lines_hide_secrets(log: tuple[logging.Logger, io.StringIO]) -> None:
+    logger, out = log
+
+    logger.info("calling with " + FIRST)
+    logger.info("calling with %s and %r", FIRST, {"token": FIRST})
+    logger.warning("named %(who)s", {"who": FIRST})
+    try:
+        raise RuntimeError(f"refused {FIRST}")
+    except RuntimeError:
+        logger.exception("the call failed")
+    logger.error("where it happened", stack_info=True)
+
+    shown = out.getvalue()
+    assert FIRST not in shown
+    assert shown.count(MASK) == 5
+    assert "RuntimeError: refused ***" in shown
+    assert "INFO mindo.test.redact calling with *** and {'token': '***'}" in shown
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_broken_log_call_does_not_show_its_arguments(
+    log: tuple[logging.Logger, io.StringIO], capsys: pytest.CaptureFixture[str]
+) -> None:
+    logger, out = log
+
+    logger.info("count %d", FIRST)
+    logger.info("nowhere to put it", FIRST)
+
+    assert FIRST not in out.getvalue()
+    assert out.getvalue().count(MASK) == 2
+    assert FIRST not in capsys.readouterr().err
+
+
+@pytest.fixture
+def logging_state() -> Iterator[None]:
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    hooks = sys.excepthook, threading.excepthook, sys.unraisablehook
+    yield
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+    for handler in handlers:
+        root.addHandler(handler)
+    root.setLevel(level)
+    sys.excepthook, threading.excepthook, sys.unraisablehook = hooks
+    logging.captureWarnings(False)
+
+
+def fail_with(text: str) -> None:
+    raise RuntimeError(text)
+
+
+class Loud:
+    def __del__(self) -> None:
+        raise RuntimeError(f"closing {FIRST}")
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.usefixtures("logging_state")
+def test_ac_014_1_every_log_line_warning_and_uncaught_error_is_masked(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = io.StringIO()
+    setup_logging(Redactor([FIRST]), stream=out)
+
+    logging.getLogger("some.library").warning("retrying with %s", FIRST)
+    logging.getLogger("some.library").info("count %d", FIRST)
+    warnings.warn(f"deprecated {FIRST}", UserWarning, stacklevel=1)
+    try:
+        fail_with(f"refused {FIRST}")
+    except RuntimeError:
+        sys.excepthook(*sys.exc_info())
+    thread = threading.Thread(target=fail_with, args=(f"thread saw {FIRST}",))
+    thread.start()
+    thread.join()
+    Loud()
+
+    shown = out.getvalue()
+    assert FIRST not in shown
+    for expected in [
+        "retrying with ***",
+        "deprecated ***",
+        "RuntimeError: refused ***",
+        "RuntimeError: thread saw ***",
+        "RuntimeError: closing ***",
+    ]:
+        assert expected in shown, shown
+    assert FIRST not in capsys.readouterr().err
+
+
+class Closed(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError("the stream is gone")
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.usefixtures("logging_state")
+def test_ac_014_1_log_line_that_cannot_be_written_is_not_shown_elsewhere(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    setup_logging(Redactor([FIRST]), stream=Closed())
+
+    logging.getLogger("some.library").warning("retrying with %s", FIRST)
+
+    assert FIRST not in capsys.readouterr().err
+
+
+FULL_FILE = """\
+database_url: ${S01}
+llm:
+  - name: main
+    url: https://llm.example.com/v1
+    token: ${S02}
+    model: my-model
+mcp_servers:
+  - name: wiki
+    url: https://mcp.example.com/mcp
+    token: ${S03}
+    env:
+      EXTRA: ${S04}
+      OTHER: ${S05}
+apis:
+  - name: by-token
+    base_url: https://api.example.com
+    auth:
+      type: bearer
+      token: ${S06}
+    endpoints:
+      - method: GET
+        path: /orders
+  - name: by-header
+    base_url: https://api.example.com
+    auth:
+      type: header
+      header: X-Api-Key
+      value: ${S07}
+    endpoints:
+      - method: GET
+        path: /orders
+  - name: by-password
+    base_url: https://api.example.com
+    auth:
+      type: basic
+      username: mindo
+      password: ${S08}
+    endpoints:
+      - method: GET
+        path: /orders
+messengers:
+  - name: work
+    kind: slack
+    bot_token: ${S09}
+    app_token: ${S10}
+resources:
+  - name: shop
+    repo: example-org/shop
+    token: ${S11}
+    check: make test
+emergency_webhook: ${S12}
+executor_hub:
+  listen: 0.0.0.0:8443
+  tls_cert: ./hub.crt
+  tls_key: ./hub.key
+executors:
+  - name: office-pc
+    token: ${S13}
+"""
+SECRET_SETTINGS = [
+    "ApiAuth.password",
+    "ApiAuth.token",
+    "ApiAuth.value",
+    "Config.database_url",
+    "Config.emergency_webhook",
+    "Executor.token",
+    "Llm.token",
+    "McpServer.env",
+    "McpServer.token",
+    "Messenger.app_token",
+    "Messenger.bot_token",
+    "Resource.token",
+]
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_configuration_lists_every_secret_it_holds(tmp_path: Path) -> None:
+    path = tmp_path / "mindo.yaml"
+    path.write_text(FULL_FILE, encoding="utf-8")
+    env = {f"S{number:02}": f"value-of-secret-{number:02}" for number in range(1, 14)}
+    env["S01"] = DATABASE
+
+    config = load_config(path, env=env)
+
+    assert config.secret_values() == frozenset(env.values())
+    # A secret setting added later has to be added to the file above as well.
+    in_the_model = sorted(
+        f"{model.__name__}.{name}"
+        for model in Strict.__subclasses__()
+        for name, info in model.model_fields.items()
+        if "Secret" in repr(info.annotation)
+    )
+    assert in_the_model == SECRET_SETTINGS
+    assert len(SECRET_SETTINGS) + 1 == len(env)
+    said = " ".join(env.values()) + " db-pass@word-1"
+    assert set(Redactor(config.secret_values()).text(said).split()) == {MASK}
+
+
+def mode_of(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+@pytest.fixture(params=[0o000, 0o022, 0o077, 0o777], ids=lambda mask: f"umask {mask:03o}")
+def umask(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[int]:
+    # tmp_path is asked for so that it is made before the umask changes.
+    before = os.umask(request.param)
+    yield request.param
+    os.umask(before)
 
 
 @pytest.mark.ac("AC-014-6")
-def test_ac_014_6() -> None:
-    pytest.fail("not built yet")
+@pytest.mark.usefixtures("umask")
+def test_ac_014_6_new_files_and_folders_are_for_this_account_only(tmp_path: Path) -> None:
+    folder = private_dir(tmp_path / "artifacts" / "2026" / "12")
+    write_private(folder / "report.pdf", b"%PDF-1.7")
+    with open_private(folder / "large.bin") as out:
+        out.write(b"first ")
+        out.write(b"second")
+
+    made = [tmp_path / "artifacts", tmp_path / "artifacts" / "2026", folder]
+    assert [mode_of(path) for path in made] == [0o700, 0o700, 0o700]
+    assert mode_of(folder / "report.pdf") == 0o600
+    assert mode_of(folder / "large.bin") == 0o600
+    assert (folder / "report.pdf").read_bytes() == b"%PDF-1.7"
+    assert (folder / "large.bin").read_bytes() == b"first second"
+    assert folder == tmp_path / "artifacts" / "2026" / "12"
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_folders_that_were_there_above_are_left_alone(tmp_path: Path) -> None:
+    tmp_path.chmod(0o755)
+
+    private_dir(tmp_path / "profiles" / "work")
+
+    assert mode_of(tmp_path) == 0o755
+    assert mode_of(tmp_path / "profiles") == 0o700
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_loose_file_or_folder_is_tightened(tmp_path: Path) -> None:
+    folder = tmp_path / "artifacts"
+    folder.mkdir()
+    folder.chmod(0o755)
+    report = folder / "report.pdf"
+    report.write_bytes(b"the old report, longer than the new one")
+    report.chmod(0o644)
+
+    assert private_dir(folder) == folder
+    write_private(report, b"new")
+
+    assert mode_of(folder) == 0o700
+    assert mode_of(report) == 0o600
+    assert report.read_bytes() == b"new"
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_link_is_not_followed(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere.txt"
+    elsewhere.write_bytes(b"keep")
+    elsewhere.chmod(0o644)
+    (tmp_path / "report.pdf").symlink_to(elsewhere)
+    (tmp_path / "dangling").symlink_to(tmp_path / "not-there")
+    other = tmp_path / "other-folder"
+    other.mkdir()
+    other.chmod(0o755)
+    (tmp_path / "profile").symlink_to(other, target_is_directory=True)
+
+    with pytest.raises(FileRefused):
+        write_private(tmp_path / "report.pdf", b"new")
+    with pytest.raises(FileRefused):
+        write_private(tmp_path / "dangling", b"new")
+    with pytest.raises(FileRefused):
+        private_dir(tmp_path / "profile")
+
+    assert elsewhere.read_bytes() == b"keep"
+    assert mode_of(elsewhere) == 0o644
+    assert not (tmp_path / "not-there").exists()
+    assert mode_of(other) == 0o755
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_only_a_regular_file_or_a_folder_is_accepted(tmp_path: Path) -> None:
+    os.mkfifo(tmp_path / "pipe")
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "plain").write_bytes(b"keep")
+
+    started = time.monotonic()
+    with pytest.raises(FileRefused):
+        write_private(tmp_path / "pipe", b"new")
+    with pytest.raises(FileRefused):
+        write_private(tmp_path / "folder", b"new")
+    with pytest.raises(FileRefused):
+        private_dir(tmp_path / "plain")
+
+    assert time.monotonic() - started < 2
+    assert (tmp_path / "plain").read_bytes() == b"keep"
+
+
+@pytest.mark.ac("AC-014-6")
+def test_ac_014_6_file_or_folder_of_another_account_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    theirs = tmp_path / "report.pdf"
+    theirs.write_bytes(b"keep")
+    theirs.chmod(0o666)
+    folder = tmp_path / "profile"
+    folder.mkdir()
+    folder.chmod(0o777)
+    someone_else = os.getuid() + 1
+    monkeypatch.setattr(os, "geteuid", lambda: someone_else)
+
+    with pytest.raises(FileRefused):
+        write_private(theirs, b"new")
+    with pytest.raises(FileRefused):
+        private_dir(folder)
+
+    assert theirs.read_bytes() == b"keep"
+    assert mode_of(theirs) == 0o666
+    assert mode_of(folder) == 0o777
