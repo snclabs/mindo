@@ -1,6 +1,11 @@
-"""Loading the configuration: read, check the shape, check what refers to what."""
+"""Loading the configuration: read, check the shape, check what refers to what.
 
-import difflib
+A message never repeats text from the file unless that text is a setting name or one
+plain word. Anything else may be a piece of a secret typed into the file by mistake,
+which YAML can read as a key, a name or part of another value; it is pointed at by
+where it is written instead.
+"""
+
 import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -9,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from mindo.config.model import Config, Target, setting_names
+from mindo.config.model import Config, Target, setting_names, settings_chosen_by_type
 from mindo.config.problems import ConfigError, Problem
 from mindo.config.text import Document, read_yaml
 from mindo.config.values import host_of
@@ -22,11 +27,11 @@ _PLAIN_MESSAGES = {
     "union_tag_not_found": "needs a type",
 }
 _SETTING_NAMES = setting_names()
+_CHOSEN_BY_TYPE = settings_chosen_by_type()
 # What a mistyped setting name can look like: one word, nothing YAML would have split.
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
-# What an item's name must look like to be shown: one plain word. A quote left open on
-# the name's line makes YAML run the following lines into the name.
-_NAME = re.compile(r"[\w.-]{1,60}")
+# One plain word: the only text from the file, besides setting names, that is repeated.
+_PLAIN = re.compile(r"[\w.-]{1,60}")
 MOST_PROBLEMS_REPORTED = 200
 
 
@@ -40,23 +45,23 @@ def _steps(
     """The real steps of a location, each as (part, what it is taken from, what it leads to).
 
     A validator's location also carries labels for the alternatives of a union. They are
-    not steps and are left out, including the label of the alternative chosen by "type",
-    which comes once, right after the mapping it describes, and can look like one of that
-    mapping's own keys (as "tool" does).
+    not steps and are left out. For a setting whose shape is chosen by its "type" key, the
+    label comes once, right after the setting, and can look like one of the chosen shape's
+    own keys (as "tool" does); it is told apart by that position.
     """
     node: Any = document.data
-    label_taken = False
+    label_due = False
     last = len(location) - 1
     for position, part in enumerate(location):
         if isinstance(part, int):
             item = node[part] if isinstance(node, list) and 0 <= part < len(node) else None
             yield part, node, item
-            node, label_taken = item, False
-        elif isinstance(node, dict) and not label_taken and node.get("type") == part:
-            label_taken = True
+            node, label_due = item, False
+        elif label_due and isinstance(node, dict) and node.get("type") == part:
+            label_due = False
         elif isinstance(node, dict) and part in node:
             yield part, node, node[part]
-            node, label_taken = node[part], False
+            node, label_due = node[part], part in _CHOSEN_BY_TYPE
         elif position == last and (isinstance(node, dict) or node is None):
             yield part, node, None  # a required key that is missing
             node = None
@@ -65,20 +70,19 @@ def _steps(
 def _where(location: Sequence[int | str], document: Document) -> str:
     """Turn a location such as ("llm", 0, "token") into "llm[main].token".
 
-    Only setting names are repeated. Any other key (the name of an environment variable
-    or a tool, or text that YAML took for a key, which may be a piece of a secret typed
-    into the file) is pointed at by where it is written instead. A list item shows its
-    name when that is one plain word, and its position otherwise.
+    A key that is not a setting name (an environment variable's or a tool's name, or
+    text YAML took for a key) is shown as where it is written, e.g. "env[line 12]".
+    A list item shows its name when that is one plain word, and its position otherwise.
     """
     text = ""
     for part, parent, child in _steps(location, document):
         if isinstance(part, int):
             name = child.get("name") if isinstance(child, dict) else None
-            text += f"[{name if isinstance(name, str) and _NAME.fullmatch(name) else part}]"
+            text += f"[{name if isinstance(name, str) and _PLAIN.fullmatch(name) else part}]"
         elif part in _SETTING_NAMES:
             text += f".{part}" if text else part
         else:
-            return _at(text or "file", document.place_of(parent, part))
+            text += f"[{document.place_of(parent, part) or 'an entry'}]"
     return text or "file"
 
 
@@ -90,16 +94,29 @@ def _node_at(location: Sequence[int | str], document: Document) -> Any:
     return node
 
 
+def _edits_apart(one: str, other: str, most: int) -> bool:
+    """Whether two words are at most `most` single-character edits apart."""
+    if abs(len(one) - len(other)) > most:
+        return False
+    row = list(range(len(other) + 1))
+    for i, a in enumerate(one, start=1):
+        previous, row[0] = row[0], i
+        for j, b in enumerate(other, start=1):
+            previous, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, previous + (a != b))
+    return row[-1] <= most
+
+
 def _unknown_key(location: Sequence[int | str], document: Document) -> Problem:
     key = str(location[-1])
     parent = _where(location[:-1], document)
     named = f"{parent}.{key}" if parent != "file" else key
     if key in _SETTING_NAMES:
         return Problem(named, "is not a known key here")
-    meant = difflib.get_close_matches(key, _SETTING_NAMES, n=1, cutoff=0.75)
-    if meant and _WORD.fullmatch(key):
-        return Problem(named, f"is not a known key; did you mean {meant[0]}?")
-    # Not a setting name nor close to one. It may be a piece of a value that YAML took
+    if _WORD.fullmatch(key):
+        meant = sorted(name for name in _SETTING_NAMES if _edits_apart(key, name, 2))
+        if meant:
+            return Problem(named, f"is not a known key; did you mean {meant[0]}?")
+    # Not a setting name nor a slip of one. It may be a piece of a value that YAML took
     # for a key, so it is pointed at and not repeated.
     place = document.place_of(_node_at(location[:-1], document), key)
     return Problem(_at(parent, place), "has an unknown key")
@@ -107,7 +124,12 @@ def _unknown_key(location: Sequence[int | str], document: Document) -> Problem:
 
 def _shape_problems(error: ValidationError, document: Document) -> list[Problem]:
     problems: dict[Problem, None] = {}
-    for detail in error.errors(include_url=False, include_input=False, include_context=False):
+    details = error.errors(include_url=False, include_input=False, include_context=False)
+    for count, detail in enumerate(details):
+        if len(problems) >= MOST_PROBLEMS_REPORTED:
+            more = len(details) - count
+            problems[Problem("file", f"has {more} more problems; fix these first")] = None
+            break
         if detail["type"] == "extra_forbidden":
             problems[_unknown_key(detail["loc"], document)] = None
             continue
@@ -117,7 +139,13 @@ def _shape_problems(error: ValidationError, document: Document) -> list[Problem]
     return list(problems)
 
 
+def _named(kind: str, text: str) -> str:
+    """ "messenger work", or "the messenger it names" when the name is not one plain word."""
+    return f"{kind} {text}" if _PLAIN.fullmatch(text) else f"the {kind} it names"
+
+
 def _reference_problems(config: Config) -> list[Problem]:
+    """Problems between items. Item names here are plain words: the shape check saw to it."""
     problems: list[Problem] = []
 
     def refuse(where: str, message: str) -> None:
@@ -141,18 +169,20 @@ def _reference_problems(config: Config) -> list[Problem]:
             seen.add(item.name)
 
     messengers = {messenger.name: messenger for messenger in config.messengers}
+    conversations = {
+        messenger.name: {c.id for c in messenger.conversations}
+        | {c.screen_name for c in messenger.conversations}
+        for messenger in config.messengers
+    }
     executors = {executor.name for executor in config.executors}
     approvers = {person.name for person in config.people if "approver" in person.roles}
 
     def target_problem(target: Target) -> str | None:
-        messenger = messengers.get(target.messenger)
-        if messenger is None:
+        if target.messenger not in messengers:
             return f"messenger {target.messenger} is not registered"
-        known = {c.id for c in messenger.conversations} | {
-            c.screen_name for c in messenger.conversations
-        }
-        if target.conversation not in known:
-            return f"conversation {target.conversation} is not registered in {target.messenger}"
+        if target.conversation not in conversations[target.messenger]:
+            named = _named("conversation", target.conversation)
+            return f"{named} is not registered in {target.messenger}"
         return None
 
     for messenger in config.messengers:
@@ -172,9 +202,10 @@ def _reference_problems(config: Config) -> list[Problem]:
         for key in ("ids", "display_names"):
             for messenger_name in getattr(person, key):
                 if messenger_name not in messengers:
+                    shown = messenger_name if _PLAIN.fullmatch(messenger_name) else "an entry"
                     refuse(
-                        f"people[{person.name}].{key}.{messenger_name}",
-                        f"messenger {messenger_name} is not registered",
+                        f"people[{person.name}].{key}.{shown}",
+                        f"{_named('messenger', messenger_name)} is not registered",
                     )
 
     for person in config.people:
@@ -198,7 +229,7 @@ def _reference_problems(config: Config) -> list[Problem]:
         if len(parts) != 3 or parts[0] not in tool_owners:
             return "must look like mcp.<server>.<tool> or api.<name>.<operation>"
         if parts[1] not in tool_owners[parts[0]]:
-            return f"{parts[0]} {parts[1]} is not registered"
+            return f"{_named(parts[0], parts[1])} is not registered"
         return None
 
     for watch in config.watches:
@@ -241,7 +272,7 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     Secrets are taken from `env` (the process environment by default). Raises
     ConfigError listing every problem; nothing is started with a file that has one.
     """
-    document = read_yaml(path)
+    document = read_yaml(path, _SETTING_NAMES)
     environment = os.environ if env is None else env
     config: Config | None = None
     try:
@@ -250,11 +281,11 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
         problems = _shape_problems(error, document)
     else:
         problems = _reference_problems(config)
-    if problems or config is None:
         more = len(problems) - MOST_PROBLEMS_REPORTED
         if more > 0:
             problems = problems[:MOST_PROBLEMS_REPORTED]
             problems.append(Problem("file", f"has {more} more problems; fix these first"))
+    if problems or config is None:
         # Raised here, outside the except block: the validator's own error quotes the
         # values it was given, which for a secret written in the file is the secret,
         # so it must not be attached to this one in any way.

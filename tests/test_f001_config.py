@@ -203,9 +203,20 @@ def test_ac_001_2_duplicate_key_names_key_and_line(tmp_path: Path) -> None:
     found = problems(tmp_path, text)
 
     assert len(found) == 1
-    assert "twice" in found[0]
+    assert "model twice" in found[0], found
     assert "line 7" in found[0], found
-    assert "model" not in found[0]
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_repeated_key_that_is_not_a_setting_is_not_named(tmp_path: Path) -> None:
+    text = VALID.replace(ENV_LINES, ENV_LINES + "      EXTRA: ${WIKI_EXTRA}\n")
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "twice" in found[0]
+    assert "line 13" in found[0], found
+    assert "EXTRA" not in found[0]
 
 
 @pytest.mark.ac("AC-001-2")
@@ -261,7 +272,7 @@ SECRET_PLACES = [
     ("database_url", "database_url: ${DB_URL}", "database_url: postgresql://u:literal-1@db/x"),
     ("llm[main].token", "token: ${LLM_TOKEN}", "token: literal-1"),
     ("mcp_servers[wiki].token", "token: ${WIKI_TOKEN}", "token: literal-1"),
-    ("mcp_servers[wiki].env (line 12)", "EXTRA: ${WIKI_EXTRA}", "EXTRA: literal-1"),
+    ("mcp_servers[wiki].env[line 12]", "EXTRA: ${WIKI_EXTRA}", "EXTRA: literal-1"),
     ("apis[orders].auth.token", "token: ${ORDERS_TOKEN}", "token: literal-1"),
     ("messengers[work].bot_token", "bot_token: ${SLACK_BOT}", "bot_token: literal-1"),
     ("messengers[work].app_token", "app_token: ${SLACK_APP}", "app_token: literal-1"),
@@ -1474,3 +1485,210 @@ def test_ac_001_2_a_huge_file_is_refused_without_reading_all_of_it(tmp_path: Pat
         tracemalloc.stop()
 
     assert most < 20_000_000
+
+
+WEBHOOK_LINE = "emergency_webhook: ${WEBHOOK}\n"
+# A quote opened on one line and closed lines later runs everything between into one value.
+# Here the value that grows is not a secret, but what it swallows is.
+SWALLOWED_SECRETS = [
+    [
+        ("      - resource: shop\n", "      - resource: 'shop\n"),
+        (WEBHOOK_LINE, "emergency_webhook: Zq9Kx7'\n"),
+    ],
+    [
+        ("      conversation: C0000000001\n", "      conversation: 'C1\n"),
+        (WEBHOOK_LINE, "emergency_webhook: Zq9Kx7'\n"),
+    ],
+    [
+        ("      messenger: work\n", "      messenger: 'work\n"),
+        (WEBHOOK_LINE, "emergency_webhook: Zq9Kx7'\n"),
+    ],
+    [
+        ("  - name: work\n", "  - name: 'work\n"),
+        ("    bot_token: ${SLACK_BOT}\n", "    bot_token: Zq9Kx7'\n"),
+    ],
+    [
+        ("  - name: office-pc\n", "  - name: 'office-pc\n"),
+        ("    token: ${PC_TOKEN}\n", "    token: Zq9Kx7'\n"),
+    ],
+    [
+        ("  - name: requester-1\n", "  - name: 'requester-1\n"),
+        ("    token: ${SHOP_TOKEN}\n", "    token: Zq9Kx7'\n"),
+    ],
+    [
+        ("    url: https://mcp.example.com/mcp\n", "    url: 'https://mcp.example.com/mcp\n"),
+        ("    token: ${WIKI_TOKEN}\n", "    token: Zq9Kx7'\n"),
+    ],
+    [
+        ("allowed_hosts: [pypi.org]\n", "allowed_hosts: ['pypi.org]\n"),
+        (WEBHOOK_LINE, "emergency_webhook: Zq9Kx7'\n"),
+    ],
+    [
+        ("      work: U0000000001\n", "      work: 'U0000000001\n"),
+        ("    token: ${SHOP_TOKEN}\n", "    token: Zq9Kx7'\n"),
+    ],
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("edits", SWALLOWED_SECRETS)
+def test_ac_001_3_secret_swallowed_by_a_quote_left_open_is_never_shown(
+    tmp_path: Path, edits: list[tuple[str, str]]
+) -> None:
+    text = VALID
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, text), env=ENV)
+
+    assert "Zq9Kx7" not in every_trace_of(raised.value)
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("where", "old", "new"),
+    [
+        ("llm[0].name", "  - name: main\n", "  - name: two words\n"),
+        ("llm[0].name", "  - name: main\n", "  - name: 'a: b'\n"),
+        (
+            "mcp_servers[wiki].url",
+            "    url: https://mcp.example.com/mcp\n",
+            "    url: 'https://mcp.example.com/a b'\n",
+        ),
+        (
+            "apis[orders].auth.header",
+            AUTH_BLOCK,
+            "      type: header\n      header: 5\n      value: ${ORDERS_TOKEN}\n",
+        ),
+    ],
+)
+def test_ac_001_2_names_and_addresses_are_one_word(
+    tmp_path: Path, where: str, old: str, new: str
+) -> None:
+    assert VALID.count(old) == 1
+
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    assert any(entry.startswith(f"{where}:") for entry in found), found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_wrong_value_of_a_tool_checks_own_tool_key_is_reported_there(
+    tmp_path: Path,
+) -> None:
+    check = (
+        "      type: tool\n      tool: [x]\n      expect:\n        path: status\n"
+        "        equals: ok\n"
+    )
+
+    found = problems(tmp_path, VALID.replace(HTTP_CHECK, check))
+
+    assert any(entry.startswith("watches[shop-health].check.tool:") for entry in found), found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_problem_below_a_key_that_is_not_a_setting_keeps_the_rest_of_its_place(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace(
+        "      delete_page: approval\n",
+        "      delete_page:\n        class: approval\n        reversible: maybe\n",
+    )
+
+    found = problems(tmp_path, text)
+
+    assert any(e.startswith("mcp_servers[wiki].tools[line 15].reversible:") for e in found), found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_long_unknown_key_that_only_ends_like_a_setting_is_not_shown(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace(
+        "    model: my-model\n", "    model: my-model\n    S3cr3tP4ssw0rdtrust_by_conversation: x\n"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert found == ["llm[main] (line 7): has an unknown key"]
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("ending", ["more: [\n", "more: {\n", "more: [x,\n"])
+def test_ac_001_2_bracket_opened_on_the_last_line_points_at_lines_that_exist(
+    tmp_path: Path, ending: str
+) -> None:
+    found = problems(tmp_path, VALID + ending)
+
+    assert len(found) == 1
+    assert "(line 67)" in found[0], found
+    assert "line 68" not in found[0]
+
+
+MANY_LINE_BRACES = (
+    "  - {\n      name: main,\n      url: https://llm.example.com/v1,\n"
+    '      token: "${LLM_TOKEN}",\n      model: my-model\n    }\n'
+)
+FOLDED = LLM_LINES.replace("token: ${LLM_TOKEN}", "token: >-\n      ${LLM_TOKEN}")
+BLOCK_TEXT = LLM_LINES.replace(
+    "model: my-model", "model: |\n      password: 'text\n      token: abc"
+)
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("written", [MANY_LINE_BRACES, FOLDED, BLOCK_TEXT])
+def test_ac_001_3_valid_lines_are_not_blamed_for_a_mistake_elsewhere(
+    tmp_path: Path, written: str
+) -> None:
+    text = VALID.replace(LLM_LINES, written)
+    load_config(write(tmp_path, text), env=ENV)
+
+    found = problems(tmp_path, text + "broken: [x\n")
+
+    assert len(found) == 1
+    assert "sets" not in found[0], found
+    assert "quote" not in found[0], found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_literal_after_the_mistake_is_not_the_one_named(tmp_path: Path) -> None:
+    text = VALID.replace("model: my-model", "model: [my-model").replace(
+        "token: ${ORDERS_TOKEN}", "token: abc"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "line 21 sets" not in found[0], found
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_the_literal_on_the_line_of_the_open_quote_is_the_one_named(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("token: ${LLM_TOKEN}", 'token: "abc').replace(
+        "token: ${WIKI_TOKEN}", "token: xyz"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "line 5 sets token" in found[0], found
+    assert "line 10 sets" not in found[0]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_a_problem_that_is_not_about_yaml_gets_no_guess_about_secrets(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("token: ${WIKI_TOKEN}", "token: xyz").replace(
+        "    model: my-model\n", "    model: my-model\n    model: other\n"
+    )
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "twice" in found[0]
+    assert "environment variable" not in found[0]

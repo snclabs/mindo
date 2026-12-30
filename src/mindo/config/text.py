@@ -6,6 +6,7 @@ file, because a line that fails to parse is often a secret written by mistake.
 """
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,8 +83,9 @@ class _StrictLoader(yaml.SafeLoader):
 
     yaml_implicit_resolvers = {}  # noqa: RUF012 - replaced, not shared with SafeLoader
 
-    def __init__(self, stream: str) -> None:
+    def __init__(self, stream: str, setting_names: frozenset[str] = frozenset()) -> None:
         super().__init__(stream)
+        self.setting_names = setting_names
         self.key_marks: dict[int, tuple[bool, dict[str, tuple[int, int]]]] = {}
 
     def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node:
@@ -124,8 +126,10 @@ class _StrictLoader(yaml.SafeLoader):
             if not isinstance(key, str):
                 raise _Refused("has a key that is not plain text", line)
             if key in seen:
-                # The key is not named: text after a comma in an unquoted value ends up as one.
-                raise _Refused("has the same key twice", line)
+                # Named only when it is a setting: text after a comma in an unquoted value
+                # ends up as a key too.
+                named = f"the key {key}" if key in self.setting_names else "the same key"
+                raise _Refused(f"has {named} twice", line)
             empty = isinstance(value_node, yaml.ScalarNode) and not value_node.value
             if node.flow_style and empty and value_node.style is None:
                 raise _Refused(
@@ -252,10 +256,33 @@ def _is_secret_path(path: tuple[str, ...]) -> bool:
 
 
 def _is_literal(written: str) -> bool:
-    written = written.strip()
-    if not written or written.startswith("#"):
+    # A comma may follow a value written on its own line inside {...}.
+    written = written.strip().removesuffix(",").rstrip()
+    if not written or written.startswith(("#", "|", ">")):
+        # Nothing on this line, or text that starts on the next one: not known.
         return False
     return not _REFERENCE_AS_WRITTEN.fullmatch(written)
+
+
+def _key_lines(lines: list[str]) -> Iterator[tuple[int, int, str, str]]:
+    """Each "key: value" line as (number, indent, key, what follows), "" for "- {...}".
+
+    Lines of a text that starts with | or > are that text, whatever they look like, and
+    are left out.
+    """
+    text_indent: int | None = None
+    for number, line in enumerate(lines, start=1):
+        if text_indent is not None:
+            if not line.strip() or len(line) - len(line.lstrip(" ")) > text_indent:
+                continue
+            text_indent = None
+        parts = _split(line)
+        if parts is None:
+            continue
+        indent, key, written = parts
+        if written.lstrip().startswith(("|", ">")):
+            text_indent = len(line) - len(line.lstrip(" "))
+        yield number, indent, key, written
 
 
 def _literal_secrets(lines: list[str]) -> list[tuple[int, str]]:
@@ -266,11 +293,7 @@ def _literal_secrets(lines: list[str]) -> list[tuple[int, str]]:
     """
     found: list[tuple[int, str]] = []
     open_keys: list[tuple[int, str]] = []
-    for number, line in enumerate(lines, start=1):
-        parts = _split(line)
-        if parts is None:
-            continue
-        indent, key, written = parts
+    for number, indent, key, written in _key_lines(lines):
         while open_keys and open_keys[-1][0] >= indent:
             open_keys.pop()
         path = tuple(name for _indent, name in open_keys)
@@ -293,13 +316,13 @@ def _open_quote(lines: list[str], stopped: int | None) -> int | None:
     lines down, and reports the trouble there.
     """
     limit = len(lines) if stopped is None else min(stopped, len(lines))
-    number = 1
-    while number <= limit:
-        parts = _split(lines[number - 1])
-        written = parts[2].strip() if parts else ""
+    closed_through = 0
+    for number, _indent, _key, written in _key_lines(lines):
+        if number > limit:
+            break
+        written = written.strip()
         quote = written[:1]
-        if quote not in ('"', "'") or not _odd_quotes(written, quote):
-            number += 1
+        if number <= closed_through or quote not in ('"', "'") or not _odd_quotes(written, quote):
             continue
         # The quote is open at the end of this line. A quoted value may run over several
         # lines; it is a mistake when the next quote character is on a "key: value" line.
@@ -308,7 +331,7 @@ def _open_quote(lines: list[str], stopped: int | None) -> int | None:
             closing += 1
         if closing > limit or _split(lines[closing - 1]) is not None:
             return number
-        number = closing + 1
+        closed_through = closing
     return None
 
 
@@ -346,7 +369,16 @@ def _describe(refused: _Refused, text: str) -> str:
     if not refused.syntax:
         return message
     bracket = refused.bracket_line
-    if bracket is not None and bracket != line:
+    # YAML's own idea of where the bracket is can be the line after it, or past the end.
+    opens_there = (
+        bracket is not None
+        and line is not None
+        and bracket < line
+        and any(character in lines[bracket - 1] for character in "[{")
+    )
+    if not opens_there:
+        bracket = None
+    if bracket is not None:
         message += f"; the {{...}} or [...] it is in opens on line {bracket}"
     opened = _open_quote(lines, line)
     if opened is not None and opened != line:
@@ -383,7 +415,7 @@ def _refused_by_yaml(error: yaml.MarkedYAMLError) -> _Refused:
     return _Refused("is not valid YAML", line, syntax=True, bracket_line=bracket)
 
 
-def _parse(raw: bytes) -> tuple[Document | None, str | None]:
+def _parse(raw: bytes, setting_names: frozenset[str]) -> tuple[Document | None, str | None]:
     """Return (document, None), or (None, why the file cannot be used)."""
     if len(raw) > LARGEST_FILE_BYTES:
         return None, f"is larger than {LARGEST_FILE_BYTES} bytes"
@@ -396,7 +428,7 @@ def _parse(raw: bytes) -> tuple[Document | None, str | None]:
         return None, f"is not UTF-8 (line {line}); save it as UTF-8"
     try:
         # Creating the loader already reads the text, and refuses some characters.
-        loader = _StrictLoader(text)
+        loader = _StrictLoader(text, setting_names)
         try:
             data = loader.get_single_data()
         finally:
@@ -414,8 +446,11 @@ def _parse(raw: bytes) -> tuple[Document | None, str | None]:
     return Document(data, loader.key_marks), None
 
 
-def read_yaml(path: Path) -> Document:
-    """Return what the file holds, or raise ConfigError saying why it cannot be read."""
+def read_yaml(path: Path, setting_names: frozenset[str] = frozenset()) -> Document:
+    """Return what the file holds, or raise ConfigError saying why it cannot be read.
+
+    `setting_names` are the keys a message may repeat (when one is written twice).
+    """
     document: Document | None = None
     try:
         with path.open("rb") as file:
@@ -424,7 +459,7 @@ def read_yaml(path: Path) -> Document:
     except OSError as error:
         failure: str | None = f"cannot read {path}: {error.strerror}"
     else:
-        document, failure = _parse(raw)
+        document, failure = _parse(raw, setting_names)
     if document is None:
         # Raised here, outside any except block, so no earlier error is attached to it.
         raise ConfigError([Problem("file", failure or "cannot be read")])

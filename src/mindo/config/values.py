@@ -91,8 +91,11 @@ def _web_address(value: str) -> str:
         scheme = urlsplit(value).scheme
     except ValueError:
         scheme = ""
-    if scheme not in ("http", "https") or not host_of(value):
-        raise PydanticCustomError("web_address", "must be an http or https address with a host")
+    one_piece = not any(character.isspace() or not character.isprintable() for character in value)
+    if scheme not in ("http", "https") or not host_of(value) or not one_piece:
+        raise PydanticCustomError(
+            "web_address", "must be an http or https address with a host and no spaces"
+        )
     return value
 
 

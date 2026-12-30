@@ -27,6 +27,8 @@ def _number_as_text(value: Any) -> Any:
 
 ActionClass = Literal["read", "write", "approval", "forbidden"]
 Name = Annotated[str, Field(min_length=1)]
+# The name of a registered item, and a reference to one: a single plain word.
+ItemName = Annotated[str, Field(pattern=r"^[\w.-]{1,60}$")]
 IdText = Annotated[str, BeforeValidator(_number_as_text), Field(min_length=1)]
 Count = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
 
@@ -53,7 +55,7 @@ ActionSetting = ActionClass | ActionRule
 
 
 class Llm(Strict):
-    name: Name
+    name: ItemName
     format: Literal["openai", "anthropic"] = "openai"
     url: WebAddress
     token: SecretValue
@@ -62,7 +64,7 @@ class Llm(Strict):
 
 
 class McpServer(Strict):
-    name: Name
+    name: ItemName
     url: WebAddress | None = None
     command: list[str] | None = None
     token: SecretValue | None = None
@@ -106,7 +108,7 @@ class ApiEndpoint(Strict):
 
 
 class Api(Strict):
-    name: Name
+    name: ItemName
     base_url: WebAddress
     auth: ApiAuth = Field(default_factory=ApiAuth)
     openapi: Path | None = None
@@ -128,7 +130,7 @@ class Conversation(Strict):
     watch: bool = True
     report: bool = False
     trust_by_conversation: bool = False
-    approver: str | None = None
+    approver: ItemName | None = None
 
     @model_validator(mode="after")
     def _approver_goes_with_one_to_one(self) -> Self:
@@ -140,18 +142,18 @@ class Conversation(Strict):
 
 
 class WebMode(Strict):
-    executor: Name
+    executor: ItemName
     url: WebAddress
     profile: Path
 
 
 class DesktopMode(Strict):
-    executor: Name
+    executor: ItemName
     profile: Path
 
 
 class Messenger(Strict):
-    name: Name
+    name: ItemName
     kind: Literal["slack", "telegram", "other"]
     mode: Literal["api", "web", "desktop"] | None = None
     bot_token: SecretValue | None = None
@@ -201,14 +203,14 @@ class Messenger(Strict):
 
 
 class Person(Strict):
-    name: Name
+    name: ItemName
     roles: Annotated[list[Literal["requester", "approver"]], Field(min_length=1)]
     ids: dict[str, IdText] = Field(default_factory=dict)
     display_names: dict[str, str] = Field(default_factory=dict)
 
 
 class Resource(Strict):
-    name: Name
+    name: ItemName
     kind: Literal["github"] = "github"
     repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
     token: SecretValue
@@ -255,12 +257,12 @@ class ToolCheck(Strict):
 
 
 class Target(Strict):
-    messenger: Name
+    messenger: ItemName
     conversation: IdText
 
 
 class ResourceFix(Strict):
-    resource: Name
+    resource: ItemName
 
 
 class ToolFix(Strict):
@@ -268,7 +270,7 @@ class ToolFix(Strict):
 
 
 class Watch(Strict):
-    name: Name
+    name: ItemName
     every: Duration
     check: Annotated[HttpCheck | CommandCheck | ToolCheck, Field(discriminator="type")]
     report_to: Target
@@ -336,7 +338,7 @@ class ExecutorHub(Strict):
 
 
 class Executor(Strict):
-    name: Name
+    name: ItemName
     token: SecretValue
 
 
@@ -370,4 +372,14 @@ def setting_names() -> frozenset[str]:
         info.alias or name
         for model in Strict.__subclasses__()
         for name, info in model.model_fields.items()
+    )
+
+
+def settings_chosen_by_type() -> frozenset[str]:
+    """The settings whose value is one of several shapes, picked by its "type" key."""
+    return frozenset(
+        info.alias or name
+        for model in Strict.__subclasses__()
+        for name, info in model.model_fields.items()
+        if info.discriminator is not None
     )
