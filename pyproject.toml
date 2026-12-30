@@ -5,8 +5,11 @@ description = "A self-directed AI agent that watches your messenger, takes reque
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "httpx>=0.28",
+    "jsonschema>=4.23",
     "pydantic>=2.14",
     "pyyaml>=6",
+    "referencing>=0.37",
 ]
 
 [build-system]
@@ -24,6 +27,7 @@ dev = [
     "mypy>=1.19",
     "pip-audit>=2.9",
     "types-pyyaml>=6.0.12.20261230",
+    "types-jsonschema>=4.26.0.20261230",
 ]
 
 [tool.pytest.ini_options]
