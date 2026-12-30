@@ -1,0 +1,93 @@
+"""The registry of tools, and the one way a tool is run."""
+
+import copy
+import json
+from collections.abc import Mapping
+from typing import Any
+
+from mindo.llm.base import ToolSpec
+from mindo.redact import Redactor
+from mindo.tools.base import Outcome, Tool
+from mindo.tools.policy import decide, describe, fingerprint
+
+_FORBIDDEN = "This action is forbidden here. It is not done, with or without approval."
+_NEEDS_APPROVAL = "This action needs the approval of an approver before it is done."
+_LONGEST_NAME = 80
+
+
+def _text(result: Any) -> str:
+    """What a tool gave back, as text for the LLM."""
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    return json.dumps(result, ensure_ascii=False, default=str)
+
+
+class Registry:
+    """Every tool mindo has. A tool is run through call() and in no other way."""
+
+    def __init__(self, redactor: Redactor) -> None:
+        self._redactor = redactor
+        self._tools: dict[str, Tool] = {}
+
+    def add(self, tool: Tool) -> None:
+        """Register a tool. A name that is taken is refused: the tool that has it stays."""
+        if tool.spec.name in self._tools:
+            raise ValueError(f"a tool named {tool.spec.name} is registered already")
+        self._tools[tool.spec.name] = tool
+
+    def specs(self, *, forbidden_too: bool = False) -> list[ToolSpec]:
+        """The tools to offer to the LLM: all but those that are forbidden outright.
+
+        With forbidden_too, every tool there is: the list to check the LLM's calls
+        against, so that a call of a forbidden tool is answered as forbidden and not as
+        a call of a tool that does not exist.
+        """
+        return [
+            tool.spec
+            for tool in self._tools.values()
+            if forbidden_too or tool.action_class != "forbidden" or tool.rule is not None
+        ]
+
+    async def call(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        context: Any = None,
+        approved: str | None = None,
+    ) -> Outcome:
+        """Run the tool if the rules allow it, and say what came of the call.
+
+        A call that needs approval runs only when approved is the fingerprint of this
+        very call, which the approval flow passes after an approver has approved it.
+        Nothing in the arguments or the context stands for that. The context is handed
+        to the tool and to its rule as it is.
+        """
+        tool = self._tools.get(name)
+        if tool is None:
+            shown = self._redactor.text(name[:_LONGEST_NAME])
+            return Outcome("unknown_tool", f'No tool is named "{shown}".')
+        try:
+            # One copy is judged, described, approved and run. The arguments given cannot
+            # be changed under the rules afterwards, nor read differently a second time.
+            arguments = copy.deepcopy(dict(arguments))
+        except Exception as error:
+            return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
+        decision = decide(tool, arguments, context)
+        if decision == "forbidden":
+            return Outcome("forbidden", _FORBIDDEN)
+        if decision == "approval":
+            try:
+                mark = fingerprint(name, arguments)
+                what = self._redactor.text(describe(name, arguments))
+            except (TypeError, ValueError) as error:
+                return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
+            if approved != mark:
+                return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, tool.reversible)
+        try:
+            result = await tool.run(arguments, context)
+        except Exception as error:
+            return Outcome("failed", self._redactor.text(f"{type(error).__name__}: {error}"))
+        return Outcome("done", self._redactor.text(_text(self._redactor.data(result))))
