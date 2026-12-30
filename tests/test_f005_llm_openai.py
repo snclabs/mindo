@@ -5,6 +5,7 @@ import re
 import socket
 import threading
 import time
+from collections.abc import AsyncIterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -396,6 +397,42 @@ async def test_ac_002_1_reply_longer_than_a_reply_can_be_is_not_read(
             await client.chat(HELLO)
         assert failure.value.kind == "bad_reply"
 
+    # The limit is on the whole reply, also when it comes in pieces that are each small.
+    class Pieces(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(5):
+                yield b" " * 600
+
+    in_pieces = OpenAiClient(
+        registered(fake.key),
+        Redactor([]),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Pieces())),
+    )
+    with pytest.raises(LlmUnavailable) as failure:
+        await in_pieces.chat(HELLO)
+    assert failure.value.kind == "bad_reply"
+
+
+@pytest.mark.ac("AC-002-1")
+@pytest.mark.parametrize(("limit", "to_connect"), [(300.0, 10.0), (0.5, 0.5)])
+async def test_ac_002_1_connection_is_given_ten_seconds_at_most(
+    limit: float, to_connect: float
+) -> None:
+    allowed: list[dict[str, float]] = []
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        allowed.append(request.extensions["timeout"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    fake = ScriptedLlm()
+    client = OpenAiClient(
+        registered(fake.key), Redactor([]), transport=httpx.MockTransport(answers), timeout=limit
+    )
+
+    await client.chat(HELLO)
+
+    assert (allowed[0]["connect"], allowed[0]["read"]) == (to_connect, limit)
+
 
 @pytest.mark.ac("AC-002-1")
 async def test_ac_002_1_what_the_server_says_instead_of_a_reply_is_kept() -> None:
@@ -433,14 +470,25 @@ async def test_ac_014_1_text_sent_to_the_llm_has_secrets_masked() -> None:
         Message("assistant", "", (earlier,)),
         Message("tool", f'{{"found": "{HIDDEN}"}}', tool_call_id="call_a"),
     ]
-    described = ToolSpec("lookup", f"Looks up {HIDDEN}", {"type": "object", "title": HIDDEN})
+    rules = {
+        "type": "object",
+        "title": HIDDEN,
+        "properties": {
+            "mode": {"enum": ["fast", f"with {HIDDEN}"], "description": f"default {HIDDEN}"}
+        },
+    }
+    described = ToolSpec("lookup", f"Looks up {HIDDEN}", rules)
 
     await client_of(fake).chat(turns, [SEARCH, described])
 
     sent = json.dumps(fake.requests[0])
     assert HIDDEN not in sent
-    assert sent.count("***") == 6
+    assert sent.count("***") == 8
     assert fake.requests[0]["messages"][1] == {"role": "user", "content": "is *** still valid?"}
+    assert fake.requests[0]["tools"][1]["function"]["parameters"]["properties"]["mode"] == {
+        "enum": ["fast", "with ***"],
+        "description": "default ***",
+    }
 
 
 @pytest.mark.ac("AC-014-1")
@@ -623,6 +671,8 @@ def test_ac_002_4_tool_whose_rules_cannot_be_applied_is_not_run(tmp_path: Path) 
         elsewhere = f"http://127.0.0.1:{server.server_address[1]}/rules.json"
         tools = [
             ToolSpec("broken", "has rules that are not a schema", {"type": 5}),
+            # Wrong in a place that these arguments would never come to.
+            ToolSpec("flawed", "", {"properties": {"limit": {"minimum": "one"}}}),
             ToolSpec("remote", "rules kept at an address", {"$ref": elsewhere}),
             ToolSpec(
                 "local", "rules kept in a file", {"properties": {"a": {"$ref": on_disk.as_uri()}}}
@@ -636,7 +686,7 @@ def test_ac_002_4_tool_whose_rules_cannot_be_applied_is_not_run(tmp_path: Path) 
         server.server_close()
         thread.join(timeout=5)
 
-    assert [found.arguments for found in checked] == [None, None, None]
+    assert [found.arguments for found in checked] == [None, None, None, None]
     assert all("cannot be applied" in (found.problem or "") for found in checked)
     # Rules kept elsewhere are not fetched: nothing was asked of the address or the file.
     assert asked_for == []
@@ -673,6 +723,40 @@ def test_ac_002_4_empty_or_cut_off_reply_is_told_to_the_llm() -> None:
     assert "cut off" in (reply_problem(said(finish="length", text="The plan is to")) or "")
     assert "cut off" in (reply_problem(said(finish="LENGTH", text="The plan is to")) or "")
     assert "cut off" in (reply_problem(said(finish="length")) or "")
+
+
+@pytest.mark.ac("AC-002-4")
+@pytest.mark.parametrize("finish", ["length", "LENGTH"])
+@pytest.mark.parametrize("arguments", ["", " ", "\n", '{"filter": "ol'])
+def test_ac_002_4_call_of_a_reply_that_was_cut_off_is_not_run(finish: str, arguments: str) -> None:
+    # Every argument is optional, so no arguments at all would fit the tool. In a reply
+    # that ended early they may be what was lost: delete everything, or only what is old?
+    deletes = ToolSpec(
+        "delete_pages", "", {"type": "object", "properties": {"filter": {"type": "string"}}}
+    )
+    reply = said(ToolCall("call_a", "delete_pages", arguments), finish=finish)
+
+    (checked,) = check_calls(reply, [deletes])
+
+    assert checked.arguments is None
+    assert "cut off" in (checked.problem or "")
+
+
+@pytest.mark.ac("AC-002-4")
+async def test_ac_002_4_call_without_arguments_goes_back_as_an_empty_object() -> None:
+    fake = ScriptedLlm()
+    fake.say("done")
+    earlier = ToolCall("call_a", "delete_page", "")
+    turns = [
+        Message("user", "go on"),
+        Message("assistant", "", (earlier,)),
+        Message("tool", "the id is missing", tool_call_id="call_a"),
+    ]
+
+    await client_of(fake).chat(turns, [DELETE])
+
+    echoed = fake.requests[0]["messages"][1]["tool_calls"][0]["function"]
+    assert echoed == {"name": "delete_page", "arguments": "{}"}
 
 
 @pytest.mark.ac("AC-002-4")

@@ -1,7 +1,7 @@
 """Shared test setup: markers and the acceptance-criterion result record."""
 
 import json
-import socket
+import sys
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,39 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "docker: needs Docker (PostgreSQL, sandbox containers)")
 
 
-_THIS_MACHINE = ("127.0.0.1", "::1", "localhost")
+# Where each of these events of the interpreter carries the host that is reached for:
+# (index of the argument, whether that argument is an address with the host first).
+_REACHING = {
+    "socket.connect": (1, True),
+    "socket.sendto": (1, True),
+    "socket.sendmsg": (1, True),
+    "socket.getaddrinfo": (0, False),
+    "socket.gethostbyname": (0, False),
+    "socket.gethostbyaddr": (0, False),
+    "socket.getnameinfo": (0, True),
+}
+_PROXY_SETTINGS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+_reached: list[str] = []
+
+
+def _watch(event: str, args: tuple[Any, ...]) -> None:
+    """Refuse, and note, a name looked up or data sent anywhere but on this machine."""
+    if event not in _REACHING:
+        return
+    index, is_address = _REACHING[event]
+    host = args[index] if len(args) > index else None
+    if is_address:
+        host = host[0] if isinstance(host, tuple) and host else None
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if not isinstance(host, str) or host in ("", "::1", "localhost") or host.startswith("127."):
+        return
+    _reached.append(f"{event} {host}")
+    raise OSError(f"a test may not reach {host}")
+
+
+# The interpreter tells of every such call, whichever library makes it and however.
+sys.addaudithook(_watch)
 
 
 @pytest.fixture(autouse=True)
@@ -26,42 +58,19 @@ def only_this_machine(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     """A test that reaches for another machine fails, whatever the code does about it.
 
     Tests talk to stand-ins on this machine. A name looked up or a connection opened
-    elsewhere means that code under test went out on its own.
+    elsewhere means that code under test went out on its own. The proxy settings of
+    whoever runs the tests are left out, so the stand-ins are reached directly.
     """
-    reached: list[str] = []
-    connect, connect_ex, look_up = (
-        socket.socket.connect,
-        socket.socket.connect_ex,
-        socket.getaddrinfo,
-    )
-
-    def outside(host: Any) -> bool:
-        name = host.decode("ascii", "replace") if isinstance(host, bytes) else host
-        if not isinstance(name, str) or name in _THIS_MACHINE:
-            return False
-        reached.append(name)
-        return True
-
-    def guarded_connect(self: socket.socket, address: Any) -> Any:
-        if isinstance(address, tuple) and outside(address[0]):
-            raise OSError(f"a test may not connect to {address[0]}")
-        return connect(self, address)
-
-    def guarded_connect_ex(self: socket.socket, address: Any) -> Any:
-        if isinstance(address, tuple) and outside(address[0]):
-            raise OSError(f"a test may not connect to {address[0]}")
-        return connect_ex(self, address)
-
-    def guarded_look_up(host: Any, *args: Any, **kwargs: Any) -> Any:
-        if host is not None and outside(host):
-            raise socket.gaierror(f"a test may not look up {host}")
-        return look_up(host, *args, **kwargs)
-
-    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
-    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
-    monkeypatch.setattr(socket, "getaddrinfo", guarded_look_up)
+    for name in _PROXY_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    before = _reached[:]
+    _reached.clear()
+    assert not before, f"another machine was reached for before this test: {before}"
     yield
-    assert not reached, f"the test reached for another machine: {reached}"
+    during = _reached[:]
+    _reached.clear()
+    assert not during, f"the test reached for another machine: {during}"
 
 
 @pytest.hookimpl(hookwrapper=True)

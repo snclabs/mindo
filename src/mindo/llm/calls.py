@@ -62,6 +62,15 @@ def _checked(call: ToolCall, tool: ToolSpec | None, known: Sequence[str], finish
         return Checked(
             call, problem=f'No tool is named "{call.name[:80]}". The tools: {names}{more}.'
         )
+    cut_off = finish.lower() == _CUT_OFF
+    if cut_off and not call.arguments.strip():
+        # No arguments stand for an empty object, but not where the reply ended early:
+        # there the arguments may be what was lost.
+        return Checked(
+            call,
+            problem="Your reply was cut off before the arguments of this call were written."
+            " Make the call again.",
+        )
     try:
         read = read_arguments(call.arguments)
     except (ValueError, RecursionError) as error:
@@ -73,7 +82,7 @@ def _checked(call: ToolCall, tool: ToolSpec | None, known: Sequence[str], finish
             )
         cut = (
             " Your reply was cut off before the call ended; make the call shorter."
-            if finish.lower() == _CUT_OFF
+            if cut_off
             else ""
         )
         return Checked(
