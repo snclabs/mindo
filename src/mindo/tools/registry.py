@@ -74,9 +74,14 @@ class Registry:
         """
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
-            # Hidden first and cut afterwards: a cut through a secret leaves part of it.
-            shown = self._redactor.text(str(name))[:_LONGEST_NAME]
+            try:
+                # Hidden first and cut afterwards: a cut through a secret leaves part of it.
+                shown = self._redactor.text(str(name))[:_LONGEST_NAME]
+            except Exception:
+                shown = type(name).__name__
             return Outcome("unknown_tool", f'No tool is named "{shown}".')
+        if tool.action_class == "forbidden":
+            return Outcome("forbidden", _FORBIDDEN)  # whatever the arguments are
         try:
             # The arguments are written down once, as JSON. What is judged, described,
             # approved and run is that one writing of them: they cannot be changed under
@@ -89,8 +94,12 @@ class Registry:
         if decision == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)
         if decision == "approval":
-            mark = fingerprint(name, arguments)
-            what = self._redactor.text(describe(name, arguments))
+            try:
+                mark = fingerprint(name, arguments)
+                what = self._redactor.text(describe(name, arguments))
+            except Exception as error:
+                # Arguments nested so deep that they can be read but not written out.
+                return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
             if type(approved) is not str or approved != mark:
                 return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, tool.reversible)
         try:

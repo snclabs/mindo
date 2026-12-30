@@ -307,7 +307,31 @@ def test_ac_012_7_words_for_the_approver_are_the_call_and_nothing_else() -> None
     beyond = describe("edit_page", {"id": chr(0xE0001)})
     assert beyond != describe("edit_page", {"id": chr(0xE000) + "1"})
     # Text that is the escape itself reads differently from the character it stands for.
-    assert describe("edit_page", {"id": "42\\u200b"}) != describe("edit_page", {"id": "42​"})
+    unseen = chr(0x200B)
+    assert describe("edit_page", {"id": "42\\u200b"}) != describe(
+        "edit_page", {"id": f"42{unseen}"}
+    )
+    # A mark is not left to be drawn over an escape, nor over the quote before a value.
+    crossed = chr(0x0338)
+    assert describe("t", {"id": f"42{unseen}{crossed}"}) == 't {"id": "42\\u200b\\u0338"}'
+    assert describe("t", {"id": f"{crossed}42"}) == 't {"id": "\\u033842"}'
+    assert describe("t", {"id": "Vie" + chr(0x0323) + chr(0x0302) + "t"}) == (
+        't {"id": "Vie\\u0323\\u0302t"}'
+    )
+    assert describe("t", {"id": "1" + chr(0xFE0F) + chr(0x20E3)}) == 't {"id": "1\\ufe0f\\u20e3"}'
+
+
+@pytest.mark.ac("AC-012-7")
+@pytest.mark.parametrize(
+    "code",
+    [0x034F, 0x17B4, 0x180B, 0x200B, 0x3164, 0xFE0F, 0xE0100, 0x00A0, 0x3000, 0x2028, 0xE000],
+    ids=lambda code: f"U+{code:04X}",
+)
+def test_ac_012_7_character_that_shows_nothing_is_written_out_after_any_letter(code: int) -> None:
+    written = f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+
+    # After a letter that is not ASCII, where a mark of that letter's writing would stay.
+    assert describe("t", {"id": "가" + chr(code)}) == f't {{"id": "가{written}"}}'
 
 
 @pytest.mark.ac("AC-012-7")
@@ -344,6 +368,34 @@ async def test_ac_012_7_arguments_nested_without_end_are_never_an_error() -> Non
     assert statuses[-1] == "failed"
     assert not_an_object.status == "failed"
     assert work.calls == []
+
+
+def nested(depth: int) -> Any:
+    deep: Any = "x"
+    for _ in range(depth):
+        deep = [deep]
+    return deep
+
+
+@pytest.mark.ac("AC-012-7")
+async def test_ac_012_7_call_is_answered_at_the_very_depth_where_reading_gives_out() -> None:
+    registry = registry_of(tool("delete_page", "approval"), tool("search", "read"))
+    # Find the deepest arguments that can still be read, then call just around that depth:
+    # there the arguments are read but can be nested no deeper, not even by one.
+    readable, too_deep = 100, 400_000
+    while readable + 1 < too_deep:
+        middle = (readable + too_deep) // 2
+        if (await registry.call("search", {"id": nested(middle)})).status == "done":
+            readable = middle
+        else:
+            too_deep = middle
+
+    statuses = {
+        (await registry.call("delete_page", {"id": nested(depth)})).status
+        for depth in range(readable - 6, readable + 7)
+    }
+
+    assert statuses <= {"needs_approval", "failed"}
 
 
 NOT_THE_APPROVAL: list[Any] = [
@@ -505,6 +557,10 @@ def fails(arguments: Mapping[str, Any], context: Any) -> ActionClass:
     raise KeyError("registered")
 
 
+class Dressed(str):
+    """Text of another kind than plain text, which may compare as it pleases."""
+
+
 @pytest.mark.ac("AC-012-7")
 @pytest.mark.parametrize(
     "rule",
@@ -514,8 +570,16 @@ def fails(arguments: Mapping[str, Any], context: Any) -> ActionClass:
         lambda arguments, context: None,
         lambda arguments, context: ["write"],
         lambda arguments, context: EqualToAnything("yes"),
+        lambda arguments, context: Dressed("write"),
     ],
-    ids=["fails", "answers something else", "answers nothing", "answers a list", "a trick"],
+    ids=[
+        "fails",
+        "answers something else",
+        "answers nothing",
+        "answers a list",
+        "a trick",
+        "not plain text",
+    ],
 )
 async def test_ac_012_7_rule_that_does_not_answer_properly_never_lets_a_call_run(rule: Any) -> None:
     work = Recorder()
@@ -550,6 +614,9 @@ async def test_ac_012_8_forbidden_tool_is_never_run() -> None:
     assert "forbidden" in refused.content
     assert refused.fingerprint is None
     assert work.calls == []
+    # Forbidden is the answer whatever the arguments are, also ones that cannot be read.
+    unreadable = await registry.call("pay_invoice", {"amount": float("nan")})
+    assert unreadable.status == "forbidden"
 
     # The same for an endpoint of an API, and whatever a rule of the tool would say.
     api = Api.model_validate({**ORDERS, "operations": {"GET /orders/{id}": "forbidden"}})
@@ -638,14 +705,19 @@ async def test_ac_012_5_call_always_says_what_came_of_it() -> None:
     failed = await registry.call("speechless", {})
     plain = await registry.call("plain", {})
     odd = [await registry.call(f"odd_{index}", {}) for index in range(len(cannot_be_text))]
-    no_name = [await registry.call(cast(Any, name), {}) for name in (None, 1, ["search"], b"x")]
+    names = (None, 1, ["search"], b"x", Unprintable())
+    no_name = [await registry.call(cast(Any, name), {}) for name in names]
 
     assert (failed.status, failed.content) == ("failed", "Unprintable")
     assert (plain.status, plain.content) == ("done", "done at once")
     # The work was done. A result that cannot be shown does not make it a failure, which
-    # would have the work done again.
-    assert {outcome.status for outcome in odd} == {"done"}
+    # would have the work done again. Nothing of the result is shown in its place.
+    assert {(outcome.status, outcome.content) for outcome in odd} == {
+        ("done", "(the tool ran; what it gave back cannot be shown)")
+    }
     assert {outcome.status for outcome in no_name} == {"unknown_tool"}
+    holds_a_secret = registry_of(tool("odd", "write", Recorder({(1, HIDDEN): HIDDEN})))
+    assert HIDDEN not in (await holds_a_secret.call("odd", {})).content
 
 
 @pytest.mark.ac("AC-012-7")

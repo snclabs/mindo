@@ -94,13 +94,17 @@ def fingerprint(name: str, arguments: Mapping[str, Any]) -> str:
 
 
 def _shows(char: str, before: str) -> bool:
-    """Whether the character can be seen for what it is where it stands."""
+    """Whether the character can be seen for what it is where it stands.
+
+    before is what was put out just ahead of it: a character as it is, or an escape.
+    """
     code = ord(char)
     if not char.isprintable() or any(first <= code <= last for first, last in _UNSEEN):
         return False
     if unicodedata.category(char) in ("Mn", "Me"):
-        # A mark that is drawn onto the character before it. It belongs to the writing
-        # of many languages; on a digit or a Latin letter it changes what one reads.
+        # A mark that is drawn onto what stands before it. It belongs to the writing of
+        # many languages; on a digit, a Latin letter or an escape it changes what one
+        # reads.
         return bool(before) and not before.isascii()
     return True
 
@@ -114,9 +118,11 @@ def describe(name: str, arguments: Mapping[str, Any]) -> str:
     """
     written = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=_plain)
     text = f"{name} {written}"
-    shown = []
-    for index, char in enumerate(text):
-        if _shows(char, text[index - 1] if index else ""):
+    if text.isascii() and text.isprintable():
+        return text  # nothing in it to write out: most calls
+    shown: list[str] = []
+    for char in text:
+        if _shows(char, shown[-1] if shown else ""):
             shown.append(char)
         else:
             code = ord(char)
