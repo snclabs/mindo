@@ -19,7 +19,8 @@ LARGEST_FILE_BYTES = 1_000_000
 _SECRET_KEYS = frozenset(
     {"database_url", "token", "bot_token", "app_token", "value", "password", "emergency_webhook"}
 )
-_KEY_AT_LINE_START = re.compile(r"\s*(?:-\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*:")
+_KEY_AND_VALUE = re.compile(r"\s*(?:-\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*:[ \t]*(.*)")
+_REFERENCE_AS_WRITTEN = re.compile(r"""(["']?)\$\{[A-Za-z_][A-Za-z0-9_]*\}\1\s*(?:#.*)?""")
 
 
 class _Refused(Exception):
@@ -53,23 +54,37 @@ class _StrictLoader(yaml.SafeLoader):
         if isinstance(node, yaml.ScalarNode) and node.tag not in self.yaml_constructors:
             # An unknown tag such as "!abc": keep what was written, as text.
             return f"{node.tag} {node.value}".strip()
+        line = node.start_mark.line + 1
         try:
-            return super().construct_object(node, deep=deep)
+            value = super().construct_object(node, deep=deep)
         except _Refused, yaml.YAMLError:
             raise
         except Exception:
-            line = node.start_mark.line + 1
             raise _Refused("has a value that cannot be read", line) from None
+        if isinstance(value, str) and any(
+            0xD800 <= ord(character) <= 0xDFFF for character in value
+        ):
+            raise _Refused("has text that is not valid Unicode", line)
+        return value
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
         seen: set[str] = set()
-        for key_node, _value_node in node.value:
+        for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=True)
             line = key_node.start_mark.line + 1
             if not isinstance(key, str):
                 raise _Refused("has a key that is not plain text", line)
             if key in seen:
-                raise _Refused(f"has the key {key!r} twice", line)
+                # The key is not named: text after a comma in an unquoted value ends up as one.
+                raise _Refused("has the same key twice", line)
+            if node.flow_style and isinstance(value_node, yaml.ScalarNode) and not value_node.value:
+                if value_node.style is None:
+                    raise _Refused(
+                        "has an entry without a value inside {...}; "
+                        "a value that contains a comma must be in quotes",
+                        line,
+                        syntax=True,
+                    )
             seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
@@ -90,23 +105,43 @@ _StrictLoader.add_implicit_resolver(
 )
 
 
-def _secret_key_at(text: str, line: int | None) -> str | None:
-    lines = text.splitlines()
-    if line is None or not 1 <= line <= len(lines):
-        return None
-    match = _KEY_AT_LINE_START.match(lines[line - 1])
-    return match.group(1) if match and match.group(1) in _SECRET_KEYS else None
+def _literal_secret(text: str) -> tuple[int, str] | None:
+    """The first line that sets a secret key to something other than ${NAME}, with the key.
+
+    Read from the text as written, so it works on a file YAML could not parse: a secret
+    typed in directly is the usual reason for that, and YAML may give up many lines later.
+    """
+    for number, line in enumerate(text.splitlines(), start=1):
+        match = _KEY_AND_VALUE.fullmatch(line)
+        if match is None or match.group(1) not in _SECRET_KEYS:
+            continue
+        written = match.group(2).strip()
+        if written and not written.startswith("#") and not _REFERENCE_AS_WRITTEN.fullmatch(written):
+            return number, match.group(1)
+    return None
 
 
 def _describe(refused: _Refused, text: str) -> str:
     where = f" (line {refused.line})" if refused.line is not None else ""
-    key = _secret_key_at(text, refused.line) if refused.syntax else None
-    if key is not None:
-        return (
-            f"line {refused.line} is not valid YAML; {key} holds a secret and must be an "
-            "environment variable reference such as ${NAME}, not the value itself"
+    message = f"{refused.reason}{where}"
+    literal = _literal_secret(text) if refused.syntax else None
+    if literal is not None:
+        line, key = literal
+        message += (
+            f"; line {line} sets {key} to something other than an environment variable "
+            "reference such as ${NAME}; a secret is never written in the file itself"
         )
-    return f"{refused.reason}{where}"
+    return message
+
+
+def _line_of(error: yaml.MarkedYAMLError) -> int | None:
+    """The line to point at: where an unfinished value began, else where reading stopped."""
+    began = error.context_mark
+    unfinished = error.context is not None and (
+        "flow" in error.context or "quoted" in error.context
+    )
+    mark = began if began is not None and unfinished else (error.problem_mark or began)
+    return mark.line + 1 if mark is not None else None
 
 
 def _parse(raw: bytes) -> tuple[dict[str, Any] | None, str | None]:
@@ -125,9 +160,7 @@ def _parse(raw: bytes) -> tuple[dict[str, Any] | None, str | None]:
     except _Refused as refused:
         return None, _describe(refused, text)
     except yaml.MarkedYAMLError as error:
-        mark = error.problem_mark or error.context_mark
-        bad_line = mark.line + 1 if mark else None
-        return None, _describe(_Refused("is not valid YAML", bad_line, syntax=True), text)
+        return None, _describe(_Refused("is not valid YAML", _line_of(error), syntax=True), text)
     except Exception:
         return None, "cannot be read as YAML"
     if data is None:
@@ -141,7 +174,9 @@ def read_yaml(path: Path) -> dict[str, Any]:
     """Return the file's top-level mapping, or raise ConfigError saying why it cannot be read."""
     data: dict[str, Any] | None = None
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as file:
+            # One byte past the limit is enough to know the file is too large.
+            raw = file.read(LARGEST_FILE_BYTES + 1)
     except OSError as error:
         failure: str | None = f"cannot read {path}: {error.strerror}"
     else:

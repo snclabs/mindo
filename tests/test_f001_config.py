@@ -201,7 +201,7 @@ def test_ac_001_2_duplicate_key_names_key_and_line(tmp_path: Path) -> None:
     found = problems(tmp_path, text)
 
     assert len(found) == 1
-    assert "model" in found[0]
+    assert "twice" in found[0]
     assert "line 7" in found[0], found
 
 
@@ -695,3 +695,276 @@ def test_ac_001_2_a_damaged_file_loads_or_is_refused_and_nothing_else(tmp_path: 
             assert all(value not in shown for value in ENV.values())
 
     assert refused > 300
+
+
+AUTH_LINES = "    auth:\n" + AUTH_BLOCK
+ENV_LINES = "    env:\n      EXTRA: ${WIKI_EXTRA}\n"
+LLM_LINES = (
+    "  - name: main\n    url: https://llm.example.com/v1\n"
+    "    token: ${LLM_TOKEN}\n    model: my-model\n"
+)
+EXECUTOR_LINES = "  - name: office-pc\n    token: ${PC_TOKEN}\n"
+# A literal secret with a comma, written without quotes inside {...}: YAML ends the value
+# at the comma and reads the rest as a key.
+BRACED_SECRETS = [
+    (AUTH_LINES, "    auth: {type: basic, username: mindo, password: Zq9,Kx7}\n", 19),
+    (AUTH_LINES, "    auth: {type: basic, username: mindo, password: Zq9,Kx7,Kx7}\n", 19),
+    (AUTH_LINES, "    auth: {type: header, header: X-Api-Key, value: Zq9,Kx7}\n", 19),
+    (ENV_LINES, "    env: {EXTRA: Zq9,Kx7}\n", 11),
+    (LLM_LINES, "  - {name: main, url: https://llm.example.com/v1, token: Zq9,Kx7, model: m}\n", 3),
+    (EXECUTOR_LINES, "  - {name: office-pc, token: Zq9,Kx7}\n", None),
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize(("block", "braced", "line"), BRACED_SECRETS)
+def test_ac_001_3_literal_secret_with_a_comma_inside_braces_never_leaks(
+    tmp_path: Path, block: str, braced: str, line: int | None
+) -> None:
+    assert VALID.count(block) == 1
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, VALID.replace(block, braced)), env=ENV)
+
+    shown = every_trace_of(raised.value)
+    assert "Kx7" not in shown
+    assert "Zq9" not in shown
+    if line is not None:
+        assert f"line {line}" in shown
+
+
+@pytest.mark.ac("AC-001-3")
+def test_ac_001_3_unknown_key_that_does_not_look_like_a_setting_is_not_shown(
+    tmp_path: Path,
+) -> None:
+    text = VALID.replace("    model: my-model\n", "    model: my-model\n    Kx7-Zq9: 1\n")
+
+    found = problems(tmp_path, text)
+
+    assert any(entry.startswith("llm[main]:") and "unknown key" in entry for entry in found), found
+    assert all("Kx7" not in entry for entry in found)
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("written", ["[literal-1", "{literal-1", '"literal-1', "'literal-1"])
+def test_ac_001_3_unfinished_secret_value_points_at_its_own_line(
+    tmp_path: Path, written: str
+) -> None:
+    found = problems(tmp_path, VALID.replace("token: ${LLM_TOKEN}", f"token: {written}"))
+
+    assert len(found) == 1
+    assert "line 5" in found[0], found
+    assert "environment variable" in found[0]
+    assert "literal-1" not in found[0]
+
+
+CONVERSATION = "      - id: C0000000001\n        report: true\n"
+HTTP_CHECK = "      type: http\n      url: https://shop.example.com/health\n"
+TOOL_CHECK = "      type: tool\n      tool: {}\n      expect:\n        path: status\n{}"
+HUB = "executor_hub:\n  listen: 0.0.0.0:8443\n  tls_cert: ./hub.crt\n  tls_key: ./hub.key\n"
+ENDPOINTS = (
+    "    endpoints:\n      - method: GET\n        path: /orders/{id}\n"
+    "        description: Read one order\n"
+)
+WEB = (
+    "    web:\n      executor: {}\n      url: https://chat.example.com\n"
+    "      profile: ./work-web.yaml\n"
+)
+# Each rule of the file: what to change in a valid file, and where the problem is reported.
+BROKEN_RULES = [
+    ("mcp_servers[wiki]", "    url: https://mcp.example.com/mcp\n", ""),
+    (
+        "mcp_servers[wiki]",
+        "    url: https://mcp.example.com/mcp\n",
+        "    url: https://mcp.example.com/mcp\n    command: [run-wiki]\n",
+    ),
+    ("apis[orders].auth", AUTH_BLOCK, "      type: bearer\n"),
+    ("apis[orders].auth", AUTH_BLOCK, "      type: header\n      value: ${ORDERS_TOKEN}\n"),
+    ("apis[orders].auth", AUTH_BLOCK, "      type: basic\n      password: ${ORDERS_TOKEN}\n"),
+    ("apis[orders]", ENDPOINTS, ""),
+    ("apis[orders]", ENDPOINTS, "    openapi: ./orders.yaml\n" + ENDPOINTS),
+    ("executor_hub", HUB, ""),
+    ("executor_hub", "  tls_key: ./hub.key\n", ""),
+    ("executor_hub", "  tls_cert: ./hub.crt\n  tls_key: ./hub.key\n", ""),
+    (
+        "executor_hub",
+        "  tls_key: ./hub.key\n",
+        "  tls_key: ./hub.key\n  local_listen: 0.0.0.0:8442\n",
+    ),
+    ("llm", LLM_LINES, ""),
+    ("llm[main].name", LLM_LINES, LLM_LINES + LLM_LINES),
+    (
+        "messengers[work].conversations[1]",
+        CONVERSATION,
+        CONVERSATION + "      - id: D0000000001\n        kind: one_to_one\n",
+    ),
+    (
+        "messengers[work].conversations[0]",
+        CONVERSATION,
+        CONVERSATION + "        approver: requester-1\n",
+    ),
+    ("messengers[work]", "    mode: api\n", "    mode: web\n"),
+    ("messengers[work]", "    mode: api\n", "    mode: desktop\n"),
+    ("messengers[work]", "    kind: slack\n", "    kind: other\n"),
+    ("messengers[work]", CONVERSATION, "      - report: true\n"),
+    (
+        "messengers[work].web.executor",
+        "    conversations:\n",
+        WEB.format("nobody") + "    conversations:\n",
+    ),
+    (
+        "messengers[work].conversations[1].approver",
+        CONVERSATION,
+        CONVERSATION
+        + "      - id: D0000000001\n        kind: one_to_one\n        approver: nobody\n",
+    ),
+    ("watches[shop-health].report_to", "      messenger: work\n", "      messenger: other\n"),
+    ("people[requester-1].ids.other", "      work: U0000000001\n", "      other: U0000000001\n"),
+    ("people[requester-1].roles", "    roles: [requester, approver]\n", "    roles: []\n"),
+    ("people[requester-1].roles[0]", "    roles: [requester, approver]\n", "    roles: [owner]\n"),
+    (
+        "watches[shop-health].allowed_fixes[0].resource",
+        "      - resource: shop\n",
+        "      - resource: other\n",
+    ),
+    (
+        "watches[shop-health].allowed_fixes[0].tool",
+        "      - resource: shop\n",
+        "      - tool: mcp.other.search\n",
+    ),
+    (
+        "watches[shop-health].allowed_fixes[0].tool",
+        "      - resource: shop\n",
+        "      - tool: search\n",
+    ),
+    (
+        "watches[shop-health].check.tool",
+        HTTP_CHECK,
+        TOOL_CHECK.format("api.other.GET /health", "        equals: ok\n"),
+    ),
+    (
+        "watches[shop-health].check.expect",
+        HTTP_CHECK,
+        TOOL_CHECK.format("api.orders.GET /orders/{id}", ""),
+    ),
+    (
+        "watches[shop-health].check.expect",
+        HTTP_CHECK,
+        TOOL_CHECK.format(
+            "api.orders.GET /orders/{id}", "        equals: ok\n        contains: o\n"
+        ),
+    ),
+    ("watches[shop-health].check", HTTP_CHECK, "      type: ping\n"),
+    ("watches[shop-health].check.max_seconds", HTTP_CHECK, HTTP_CHECK + "      max_seconds: -1\n"),
+    ("watches[shop-health].check.max_seconds", HTTP_CHECK, HTTP_CHECK + "      max_seconds: 0\n"),
+    ("watches[shop-health].check.max_seconds", HTTP_CHECK, HTTP_CHECK + "      max_seconds: nan\n"),
+    ("watches[shop-health].check.max_seconds", HTTP_CHECK, HTTP_CHECK + "      max_seconds: inf\n"),
+    ("allowed_hosts[1]", "allowed_hosts: [pypi.org]", "allowed_hosts: [pypi.org, api.example.com]"),
+    ("allowed_hosts[1]", "allowed_hosts: [pypi.org]", "allowed_hosts: [pypi.org, mcp.example.com]"),
+    ("allowed_hosts[1]", "allowed_hosts: [pypi.org]", "allowed_hosts: [pypi.org, API.Example.COM]"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: ['https://pypi.org']"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: ['pypi.org:443']"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: ['*.example.com']"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: [pypi.org.]"),
+    ("allowed_hosts[0]", "allowed_hosts: [pypi.org]", "allowed_hosts: ['']"),
+    ("resources[shop].repo", "    repo: example-org/shop\n", "    repo: not-a-repo\n"),
+    (
+        "limits.daily_tokens_warn_percent",
+        "executors:\n",
+        "limits: {daily_tokens_warn_percent: 101}\nexecutors:\n",
+    ),
+    (
+        "limits.daily_tokens_warn_percent",
+        "executors:\n",
+        "limits: {daily_tokens_warn_percent: 0}\nexecutors:\n",
+    ),
+    ("limits.task_steps", "executors:\n", "limits: {task_steps: true}\nexecutors:\n"),
+    (
+        "proposals.report_to",
+        "executors:\n",
+        "proposals:\n  report_to:\n    messenger: work\n    conversation: C9999999999\n"
+        "executors:\n",
+    ),
+]
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(("where", "old", "new"), BROKEN_RULES)
+def test_ac_001_2_each_rule_of_the_file_is_enforced(
+    tmp_path: Path, where: str, old: str, new: str
+) -> None:
+    assert VALID.count(old) == 1, old
+
+    found = problems(tmp_path, VALID.replace(old, new))
+
+    assert any(entry.startswith(f"{where}:") for entry in found), found
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_approver_must_have_the_approver_role(tmp_path: Path) -> None:
+    text = VALID.replace("roles: [requester, approver]", "roles: [requester]").replace(
+        CONVERSATION,
+        CONVERSATION
+        + "      - id: D0000000001\n        kind: one_to_one\n        approver: requester-1\n",
+    )
+
+    found = problems(tmp_path, text)
+
+    assert any(e.startswith("messengers[work].conversations[1].approver:") for e in found), found
+
+
+def test_other_ways_to_write_a_valid_file_load(tmp_path: Path) -> None:
+    text = (
+        VALID.replace(
+            "    url: https://mcp.example.com/mcp\n", "    command: [run-wiki, --quiet]\n"
+        )
+        .replace(ENDPOINTS, "    openapi: ./orders.yaml\n")
+        .replace("    mode: api\n", "")
+        .replace("    conversations:\n", WEB.format("office-pc") + "    conversations:\n")
+        .replace(CONVERSATION, "      - id: C0000000001\n        screen_name: team-ops\n")
+        .replace(HTTP_CHECK, TOOL_CHECK.format("mcp.wiki.search", "        contains: ok\n"))
+        .replace("allowed_hosts: [pypi.org]", "allowed_hosts: [PyPI.org, files.pythonhosted.org]")
+    )
+
+    config = load_config(write(tmp_path, text), env=ENV)
+
+    assert config.mcp_servers[0].command == ["run-wiki", "--quiet"]
+    assert config.apis[0].openapi == Path("orders.yaml")
+    assert config.messengers[0].uses_api() is True
+    assert config.messengers[0].uses_screen() is True
+    assert config.watches[0].check.type == "tool"
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_a_file_with_very_many_problems_reports_the_first_ones(tmp_path: Path) -> None:
+    text = VALID + "".join(f"extra_{number}: 1\n" for number in range(5000))
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 201
+    assert found[0].startswith("extra_0:")
+    assert "4800 more" in found[-1]
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_size_is_checked_before_the_file_is_read(tmp_path: Path) -> None:
+    path = tmp_path / "mindo.yaml"
+    with path.open("wb") as file:
+        file.truncate(50_000_000)
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(path, env=ENV)
+
+    assert "larger" in raised.value.problems[0].message
+
+
+@pytest.mark.ac("AC-001-2")
+def test_ac_001_2_text_that_cannot_be_printed_is_refused(tmp_path: Path) -> None:
+    half_character = chr(92) + "ud83d"
+    text = VALID.replace("name: main", f'name: "{half_character}"')
+
+    found = problems(tmp_path, text)
+
+    assert len(found) == 1
+    assert "line 3" in found[0], found
+    assert found[0].encode("utf-8")

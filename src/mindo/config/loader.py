@@ -1,6 +1,7 @@
 """Loading the configuration: read, check the shape, check what refers to what."""
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,12 @@ from mindo.config.values import host_of
 _PLAIN_MESSAGES = {
     "missing": "is required",
     "extra_forbidden": "is not a known key",
+    # The validator's own text for these two quotes the value it was given.
+    "union_tag_invalid": "has a type that is not known",
+    "union_tag_not_found": "needs a type",
 }
+_LOOKS_LIKE_A_SETTING = re.compile(r"[a-z][a-z0-9_]{0,39}")
+MOST_PROBLEMS_REPORTED = 200
 
 
 def _where(location: Sequence[int | str], data: Any) -> str:
@@ -28,6 +34,10 @@ def _where(location: Sequence[int | str], data: Any) -> str:
     node: Any = data
     last = len(location) - 1
     for position, part in enumerate(location):
+        if isinstance(node, dict) and node.get("type") == part and position != last:
+            # The label of the alternative chosen by "type", not a key (even when the
+            # alternative is named like one of its own keys, as "tool" is).
+            continue
         if isinstance(part, int):
             item = node[part] if isinstance(node, list) and part < len(node) else None
             name = item.get("name") if isinstance(item, dict) else None
@@ -42,14 +52,19 @@ def _where(location: Sequence[int | str], data: Any) -> str:
 
 
 def _shape_problems(error: ValidationError, data: Any) -> list[Problem]:
-    problems = []
+    problems: dict[Problem, None] = {}
     for detail in error.errors(include_url=False, include_input=False, include_context=False):
+        location = detail["loc"]
         message = _PLAIN_MESSAGES.get(detail["type"], detail["msg"])
         message = message.removeprefix("Value error, ")
-        problem = Problem(_where(detail["loc"], data), message)
-        if problem not in problems:
-            problems.append(problem)
-    return problems
+        unknown_key = detail["type"] == "extra_forbidden"
+        if unknown_key and not _LOOKS_LIKE_A_SETTING.fullmatch(str(location[-1])):
+            # Not a mistyped setting name. It may be a piece of a value (of a secret, even)
+            # that YAML took for a key, so it is not repeated here.
+            location = location[:-1]
+            message = "has an unknown key that does not look like a setting name"
+        problems[Problem(_where(location, data), message)] = None
+    return list(problems)
 
 
 def _reference_problems(config: Config) -> list[Problem]:
@@ -186,6 +201,10 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     else:
         problems = _reference_problems(config)
     if problems or config is None:
+        more = len(problems) - MOST_PROBLEMS_REPORTED
+        if more > 0:
+            problems = problems[:MOST_PROBLEMS_REPORTED]
+            problems.append(Problem("file", f"has {more} more problems; fix these first"))
         # Raised here, outside the except block: the validator's own error quotes the
         # values it was given, which for a secret written in the file is the secret,
         # so it must not be attached to this one in any way.

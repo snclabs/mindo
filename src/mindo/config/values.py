@@ -10,6 +10,8 @@ from pydantic_core import PydanticCustomError
 
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DURATION = re.compile(r"(\d{1,12})([smhdy])")
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST_NAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
 _UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "y": 365 * 86400}
 LONGEST_DURATION_SECONDS = 100 * _UNIT_SECONDS["y"]
 
@@ -92,6 +94,16 @@ def _web_address(value: str) -> str:
     return value
 
 
+def _host_name(value: str) -> str:
+    if len(value) > 253 or not _HOST_NAME.fullmatch(value):
+        raise PydanticCustomError(
+            "host_name",
+            "must be a host name alone, such as pypi.org: no scheme, port, path or wildcard",
+        )
+    return value.lower()
+
+
 SecretValue = Annotated[Secret, PlainValidator(_resolve_secret)]
 Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
 WebAddress = Annotated[str, AfterValidator(_web_address)]
+HostName = Annotated[str, AfterValidator(_host_name)]

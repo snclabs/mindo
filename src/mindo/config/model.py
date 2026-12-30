@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-from mindo.config.values import Duration, SecretValue, WebAddress, duration_seconds
+from mindo.config.values import Duration, HostName, SecretValue, WebAddress, duration_seconds
 
 MAX_RECORD_RETENTION = timedelta(days=3 * 365)
 
@@ -28,7 +28,7 @@ def _number_as_text(value: Any) -> Any:
 ActionClass = Literal["read", "write", "approval", "forbidden"]
 Name = Annotated[str, Field(min_length=1)]
 IdText = Annotated[str, BeforeValidator(_number_as_text), Field(min_length=1)]
-Count = Annotated[int, Field(ge=1, le=1_000_000_000)]
+Count = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
 
 
 def _yes_no(value: Any) -> Any:
@@ -223,7 +223,7 @@ class HttpCheck(Strict):
     type: Literal["http"]
     url: WebAddress
     expect_status: int = 200
-    max_seconds: float | None = None
+    max_seconds: Annotated[float, Field(gt=0, le=3600)] | None = None
     expect_text: str | None = None
 
 
@@ -354,7 +354,7 @@ class Config(Strict):
     people: list[Person] = Field(default_factory=list)
     resources: list[Resource] = Field(default_factory=list)
     watches: list[Watch] = Field(default_factory=list)
-    allowed_hosts: list[str] = Field(default_factory=list)
+    allowed_hosts: list[HostName] = Field(default_factory=list)
     limits: Limits = Field(default_factory=Limits)
     retention: Retention = Field(default_factory=Retention)
     proposals: Proposals = Field(default_factory=Proposals)
