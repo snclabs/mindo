@@ -1,0 +1,72 @@
+name: desktop-probe
+
+# Runs only when started by hand (Actions > desktop-probe > Run workflow).
+#
+# Answers one question before the desktop-control code is written: on the
+# hosted Linux, Windows and macOS runners, can a program take a screenshot of
+# a window, type into it and read it through the accessibility API? The probe
+# prints one JSON result per runner and does not fail the job when a
+# capability is missing; read the "Run the probe" step.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install the desktop libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb openbox dbus-x11 at-spi2-core gir1.2-atspi-2.0 \
+            libgirepository-2.0-dev libcairo2-dev pkg-config gcc \
+            libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libdbus-1-3 libfontconfig1
+
+      - name: Run the probe (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: xcb
+          QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
+          QT_ACCESSIBILITY: "1"
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            openbox &
+            sleep 2
+            /usr/libexec/at-spi-bus-launcher --launch-immediately &
+            sleep 2
+            uv run --no-project --python 3.14 \
+              --with PySide6 --with mss --with pynput --with pygobject \
+              python spikes/desktop_probe/probe.py
+          '
+
+      - name: Run the probe (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          uv run --no-project --python 3.14
+          --with PySide6 --with mss --with pynput --with uiautomation
+          python spikes/desktop_probe/probe.py
+
+      - name: Run the probe (macOS)
+        if: runner.os == 'macOS'
+        run: >
+          uv run --no-project --python 3.14
+          --with PySide6 --with mss --with pynput
+          --with pyobjc-framework-ApplicationServices
+          python spikes/desktop_probe/probe.py
