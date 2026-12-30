@@ -6,6 +6,7 @@ which YAML can read as a key, a name or part of another value; it is pointed at 
 where it is written instead.
 """
 
+import functools
 import os
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -112,6 +113,7 @@ def _edits(one: str, other: str) -> int:
     return rows[-1][-1]
 
 
+@functools.lru_cache(maxsize=1024)
 def _setting_meant(key: str) -> str | None:
     """The setting a mistyped key most likely stands for, or None when none is near."""
     if len(key) < 3 or not _WORD.fullmatch(key):

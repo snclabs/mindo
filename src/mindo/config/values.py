@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+import unicodedata
 from datetime import timedelta
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -126,11 +127,15 @@ Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
 def _item_name(value: str) -> str:
     # A quote left open on the name's line runs the next lines into the name; those
     # lines are "key: value", so a name with a colon is refused.
-    plain = value.isprintable() and ":" not in value and value == value.strip()
+    # Spaces of any script are fine (a no-break space, an ideographic space); control
+    # characters and line or paragraph separators are not.
+    one_line = not any(unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cs") for c in value)
+    plain = one_line and ":" not in value and value == value.strip()
     if not 1 <= len(value) <= 60 or not plain:
         raise PydanticCustomError(
             "item_name",
-            "must be a name of at most 60 characters on one line, without a colon",
+            "must be a name of at most 60 characters on one line, without a colon, a control "
+            "character, or a space at either end",
         )
     return value
 

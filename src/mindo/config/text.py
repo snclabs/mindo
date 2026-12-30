@@ -260,16 +260,19 @@ def _is_literal(written: str) -> bool:
     if not written or written.startswith(("#", "|", ">")):
         # Nothing on this line, or text that starts on the next one: not known.
         return False
-    # Inside {...} more may follow the value on its line: ", other: x}" or "}".
     if written[0] in "\"'":
         end = _closing_quote(written, written[0], 1)
-        value = written if end == -1 else written[: end + 1]
     elif written.startswith("${"):
         end = written.find("}")
-        value = written if end == -1 else written[: end + 1]
     else:
-        value = written.removesuffix(",").rstrip()
-    return not _REFERENCE_AS_WRITTEN.fullmatch(value)
+        return True
+    if end == -1:
+        return True
+    # Inside {...} more may follow the value on its line: ", other: x}", "}" or a comment.
+    # Anything else after a reference is text that was typed in.
+    value, rest = written[: end + 1], written[end + 1 :]
+    followed_by_text = rest.strip() != "" and not rest.startswith((",", "}", " #", "\t#"))
+    return followed_by_text or not _REFERENCE_AS_WRITTEN.fullmatch(value)
 
 
 def _closing_quote(text: str, quote: str, start: int = 0) -> int:

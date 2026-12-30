@@ -1878,3 +1878,207 @@ def test_ac_001_3_more_valid_lines_are_not_blamed_for_a_mistake_elsewhere(
     assert len(found) == 1
     assert "sets" not in found[0], found
     assert "quote" not in found[0], found
+
+
+# The line of each item's name. A quote opened there that closes one line later runs that
+# line into the name, and nothing else is lost: only the rule for names stands in the way.
+ITEM_NAME_LINES = [
+    "  - name: main\n",
+    "  - name: wiki\n",
+    "  - name: orders\n",
+    "  - name: work\n",
+    "  - name: requester-1\n",
+    "  - name: shop\n",
+    "  - name: shop-health\n",
+    "  - name: office-pc\n",
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize("name_line", ITEM_NAME_LINES)
+def test_ac_001_3_name_that_swallowed_only_a_secret_line_is_refused(
+    tmp_path: Path, name_line: str
+) -> None:
+    assert RICH.count(name_line) == 1
+    opened = name_line.replace("name: ", "name: '").rstrip() + "\n    note: Zq9Kx7'\n"
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, RICH.replace(name_line, opened)), env=ENV)
+
+    assert "Zq9Kx7" not in every_trace_of(raised.value)
+    assert any(problem.where.endswith(".name") for problem in raised.value.problems)
+
+
+# Names with a no-break space, an ideographic space and a zero-width joiner.
+OTHER_SPACES = ["김" + chr(0xA0) + "대리", "金" + chr(0x3000) + "部長", "a" + chr(0x200D) + "b"]
+
+
+@pytest.mark.parametrize("name", OTHER_SPACES)
+def test_a_name_may_hold_spaces_of_other_scripts(tmp_path: Path, name: str) -> None:
+    text = VALID.replace("  - name: office-pc\n", f"  - name: {name}\n")
+
+    assert load_config(write(tmp_path, text), env=ENV).executors[0].name == name
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("name", ['"a\\tb"', '"a\\u0007b"', '""', '"a\\u2028b"'])
+def test_ac_001_2_name_with_a_control_character_or_nothing_in_it_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    found = problems(tmp_path, VALID.replace("  - name: office-pc\n", f"  - name: {name}\n"))
+
+    assert any(entry.startswith("executors[0].name:") for entry in found), found
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize(
+    "written",
+    ['"${LLM_TOKEN}" Zq9', "${LLM_TOKEN}: Zq9", "'${LLM_TOKEN}'Zq9", "${LLM_TOKEN} @Zq9: x"],
+)
+def test_ac_001_3_text_after_a_reference_is_a_secret_typed_in(tmp_path: Path, written: str) -> None:
+    text = VALID.replace("token: ${LLM_TOKEN}", f"token: {written}")
+
+    with pytest.raises(ConfigError) as raised:
+        load_config(write(tmp_path, text), env=ENV)
+
+    shown = every_trace_of(raised.value)
+    assert "Zq9" not in shown
+    assert "line 5" in shown
+    assert "environment variable" in shown
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("opened", ['model: "a \\" b', "model: 'it''s"])
+def test_ac_001_2_quote_with_an_escaped_quote_in_it_is_still_seen_as_open(
+    tmp_path: Path, opened: str
+) -> None:
+    found = problems(tmp_path, VALID.replace("model: my-model", opened))
+
+    assert len(found) == 1
+    assert "quote opened on line 6" in found[0], found
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("key", "meant"),
+    [("modle", "model"), ("tyep", "type"), ("vison", "vision"), ("default-class", "default_class")],
+)
+def test_ac_001_2_slip_of_a_setting_name_is_recognised(
+    tmp_path: Path, key: str, meant: str
+) -> None:
+    text = VALID.replace("    model: my-model\n", f"    model: my-model\n    {key}: 1\n")
+
+    found = problems(tmp_path, text)
+
+    assert found == [f"llm[main].{key}: is not a known key; did you mean {meant}?"]
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize("key", ["tokx", "ID", "Zq9Kx7abc", "name2x3"])
+def test_ac_001_2_key_that_is_not_a_slip_of_a_setting_gets_no_guess(
+    tmp_path: Path, key: str
+) -> None:
+    text = VALID.replace("    model: my-model\n", f"    model: my-model\n    {key}: 1\n")
+
+    found = problems(tmp_path, text)
+
+    assert found == ["llm[main] (line 7): has an unknown key"]
+
+
+SEVERAL_WORDS = [
+    # (old, new, where the problem is, what the message says, what it must not repeat)
+    (
+        "      executor: office-pc\n      url:",
+        "      executor: Big Desk\n      url:",
+        "messengers[work].web.executor",
+        "the executor it names is not registered",
+        "Big Desk",
+    ),
+    (
+        "        approver: requester-1\n",
+        "        approver: Jane Doe\n",
+        "messengers[work].conversations[1].approver",
+        "the person it names is not registered",
+        "Jane",
+    ),
+    (
+        "      messenger: work\n",
+        "      messenger: Work Chat\n",
+        "watches[shop-health].report_to",
+        "the messenger it names is not registered",
+        "Work Chat",
+    ),
+    (
+        "      - resource: shop\n",
+        "      - resource: The Shop\n",
+        "watches[shop-health].allowed_fixes[0].resource",
+        "the resource it names is not registered",
+        "The Shop",
+    ),
+    (
+        "      conversation: C0000000001\n",
+        "      conversation: Team Ops Room\n",
+        "watches[shop-health].report_to",
+        "the conversation it names is not registered",
+        "Team Ops",
+    ),
+    (
+        "  - name: shop-health\n",
+        "  - name: Shop Health\n    every: 1m\n    check: {type: tool, tool: mcp.no such.x, "
+        "expect: {path: a, equals: b}}\n    report_to: {messenger: work, conversation: "
+        "C0000000001}\n  - name: shop-health\n",
+        "watches[0].check.tool",
+        "the mcp it names is not registered",
+        "no such",
+    ),
+    (
+        "      work: U0000000001\n",
+        "      work: U0000000001\n      Other Chat: U2\n",
+        "people[requester-1].ids.an entry",
+        "the messenger it names is not registered",
+        "Other Chat",
+    ),
+]
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize(("old", "new", "where", "says", "hidden"), SEVERAL_WORDS)
+def test_ac_001_3_name_of_several_words_is_never_repeated_in_a_message(
+    tmp_path: Path, old: str, new: str, where: str, says: str, hidden: str
+) -> None:
+    assert RICH.count(old) == 1, old
+
+    found = problems(tmp_path, RICH.replace(old, new))
+
+    matching = [entry for entry in found if entry.startswith(f"{where}:")]
+    assert matching, found
+    assert says in matching[0]
+    assert all(hidden not in entry for entry in found), found
+
+
+@pytest.mark.ac("AC-001-2")
+@pytest.mark.parametrize(
+    ("group", "name_line", "where"),
+    [
+        ("llm", "  - name: main\n", "llm[1].name"),
+        ("mcp_servers", "  - name: wiki\n", "mcp_servers[1].name"),
+        ("messengers", "  - name: work\n", "messengers[1].name"),
+        ("people", "  - name: requester-1\n", "people[1].name"),
+        ("watches", "  - name: shop-health\n", "watches[1].name"),
+    ],
+)
+def test_ac_001_2_item_named_with_several_words_twice_is_reported_by_position(
+    tmp_path: Path, group: str, name_line: str, where: str
+) -> None:
+    lines = RICH.splitlines(keepends=True)
+    start = lines.index(name_line)
+    end = next(
+        (i for i in range(start + 1, len(lines)) if not lines[i].startswith("    ")), len(lines)
+    )
+    item = ["  - name: Two Words\n", *lines[start + 1 : end]]
+    text = "".join([*lines[:start], *item, *item, *lines[end:]])
+
+    found = problems(tmp_path, text)
+
+    assert any(e.startswith(f"{where}: is used by more than one item") for e in found), found
+    assert all("Two Words" not in entry for entry in found)
