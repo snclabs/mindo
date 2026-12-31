@@ -23,6 +23,7 @@ from mindo.store.problems import StoreError, Unsure, said
 
 _LONGEST_PAYLOAD = 1_000_000
 _LONGEST_WORD = 1_000
+_LONGEST_MESSAGE = 40_000
 _CONNECT_SECONDS = 10
 _MAY_BE = "may have been kept or not"
 
@@ -233,16 +234,66 @@ class Store:
         self, kind: str, actor: str, subject: str | None = None, detail: Any = None
     ) -> int:
         """Add an entry that belongs to no task."""
+        async with self.transaction() as connection:
+            return await self.audit_in(connection, kind, actor, subject, detail)
+
+    async def audit_in(
+        self,
+        connection: psycopg.AsyncConnection,
+        kind: str,
+        actor: str,
+        subject: str | None = None,
+        detail: Any = None,
+    ) -> int:
+        """The same in a transaction that does more."""
         kept = await asyncio.to_thread(self._kept, detail)
         about = None if subject is None else self._word(subject)
-        async with self.transaction() as connection:
-            found = await connection.execute(
-                "INSERT INTO audit_log (kind, actor, subject, detail) VALUES (%s, %s, %s, %s)"
-                " RETURNING id",
-                (self._word(kind), self._word(actor), about, kept),
-            )
-            (number,) = await found.fetchone() or (0,)
-            return int(number)
+        found = await connection.execute(
+            "INSERT INTO audit_log (kind, actor, subject, detail) VALUES (%s, %s, %s, %s)"
+            " RETURNING id",
+            (self._word(kind), self._word(actor), about, kept),
+        )
+        (number,) = await found.fetchone() or (0,)
+        return int(number)
+
+    async def message_in(
+        self,
+        connection: psycopg.AsyncConnection,
+        conversation: int,
+        external_id: str,
+        *,
+        sender: str,
+        sender_name: str,
+        sent_at: datetime,
+        body: str,
+        quoted: str = "",
+        thread: str | None = None,
+        mentions_mindo: bool = False,
+    ) -> int:
+        """Keep a message that somebody wrote, whose key was noted as seen in this same
+        transaction. What it asks for is found out later. Gives its number."""
+        found = await connection.execute(
+            "INSERT INTO messages (conversation_id, direction, external_id, ident_key,"
+            " ident_ordinal, read_via, sender_key, sender_name, sent_at, body, quoted,"
+            " thread_ref, mentions_mindo, triage)"
+            " SELECT conversation_id, 'in', external_id, ident_key, ident_ordinal, 'api',"
+            " %(sender)s, %(name)s, %(at)s, %(body)s, %(quoted)s, %(thread)s, %(mentions)s,"
+            " 'pending' FROM seen_keys WHERE conversation_id = %(number)s AND external_id = %(id)s"
+            " RETURNING id",
+            {
+                "number": conversation,
+                "id": external_id,
+                "sender": self._word(sender),
+                "name": self._word(sender_name),
+                "at": sent_at,
+                "body": storable(self._redactor.head(body, _LONGEST_MESSAGE)),
+                "quoted": storable(self._redactor.head(quoted, _LONGEST_MESSAGE)) or None,
+                "thread": thread,
+                "mentions": mentions_mindo,
+            },
+        )
+        (number,) = await found.fetchone() or (0,)
+        return int(number)
 
     async def audited(self, *, after: int = 0, most: int = 10_000) -> list[Audited]:
         async with self.transaction() as connection:

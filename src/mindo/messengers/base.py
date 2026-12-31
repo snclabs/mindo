@@ -106,11 +106,26 @@ class Adapter(Protocol):
         """The messages as they come, until the connection is lost."""
         ...
 
+    def now(self) -> datetime:
+        """The time as the messenger has it, by which its messages are dated."""
+        ...
+
     async def fetch_since(
-        self, conversation: str, thread: str | None, after: str
+        self, conversation: str, thread: str | None, since: datetime
     ) -> Sequence[Incoming]:
-        """The messages after one that is known, the oldest first: those of a conversation,
-        without the replies in its threads, or those of one thread."""
+        """The messages written since then, the oldest first: those of a conversation, without
+        the replies in its threads, or those of one thread."""
+        ...
+
+    async def threads_with_replies(
+        self, conversation: str, since: datetime, begun_after: datetime
+    ) -> Sequence[str]:
+        """The threads that began after a time and in which somebody has replied since."""
+        ...
+
+    async def direct_conversations(self, users: Sequence[str]) -> dict[str, str]:
+        """The conversation that mindo has with each of these users alone, by the user ID;
+        without those there is none with."""
         ...
 
     async def send(

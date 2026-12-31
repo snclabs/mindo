@@ -34,7 +34,7 @@ from mindo.messengers.slack import Slack
 from mindo.redact import Redactor
 from mindo.store import Store, migrate
 
-LONG_AGO = "1.000000"
+LONG_AGO = datetime(2001, 1, 1, tzinfo=UTC)
 PERSON = Person.model_validate({"name": "r1", "roles": ["requester"], "ids": {"work": "U1"}})
 
 
@@ -60,6 +60,11 @@ async def until(condition: Callable[[], bool]) -> None:
             return
         await asyncio.sleep(0.02)
     raise AssertionError("it did not come about in time")
+
+
+def after(message: dict[str, Any]) -> datetime:
+    """The moment after a message."""
+    return datetime.fromtimestamp(float(message["ts"]) + 0.5, UTC)
 
 
 def fresh() -> Progress:
@@ -187,9 +192,9 @@ async def test_ac_006_1_what_was_missed_is_fetched_in_order(there: FakeSlack) ->
         there.write(f"r{number}", thread_ts=top[0]["ts"])
 
     async with connected(there) as adapter:
-        channel = await adapter.fetch_since("C1", None, known["ts"])
-        thread = await adapter.fetch_since("C1", top[0]["ts"], top[0]["ts"])
-        nothing = await adapter.fetch_since("C1", None, top[-1]["ts"])
+        channel = await adapter.fetch_since("C1", None, after(known))
+        thread = await adapter.fetch_since("C1", top[0]["ts"], after(top[0]))
+        nothing = await adapter.fetch_since("C1", None, after(top[-1]))
 
     assert [one.body for one in channel] == [f"m{number}" for number in range(8)]
     assert [one.body for one in thread] == [f"r{number}" for number in range(5)]
@@ -233,7 +238,7 @@ async def test_ac_006_2_permissions_that_are_missing_are_named(there: FakeSlack)
 
     assert amiss == [
         "bot_token: missing permissions: app_mentions:read, files:read, files:write,"
-        " reactions:write",
+        " im:read, reactions:write",
         "app_token: missing permissions: connections:write",
         "conversation C404: channel_not_found",
     ]

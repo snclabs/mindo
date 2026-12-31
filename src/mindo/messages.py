@@ -21,6 +21,17 @@ def back_again(messenger: str, mode: str, minutes: int) -> str:
     )
 
 
+def not_registered() -> str:
+    return (
+        "이 대화는 mindo 에 등록되어 있지 않아 요청을 받지 않습니다."
+        " 운영자에게 등록을 요청해 주세요."
+    )
+
+
+def too_long(longest: int) -> str:
+    return f"메시지가 너무 길어 앞의 {longest:,}자까지만 읽었습니다. 나머지는 나눠서 보내 주세요."
+
+
 def all_cut_off(reasons: dict[str, str]) -> str:
     lines = [f"- {name}: {reason}" for name, reason in reasons.items()]
     return "\n".join(["[mindo] 등록된 모든 메신저에 연결할 수 없습니다.", *lines])

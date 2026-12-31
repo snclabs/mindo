@@ -2,10 +2,10 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from mindo.messengers import Incoming, NotConnected, Outgoing, Progress
+from mindo.messengers import Incoming, NotConnected, Outgoing, Progress, Refused
 
 
 def message(body: str, number: str = "1", **more: Any) -> Incoming:
@@ -31,6 +31,10 @@ class Played:
         self.made: list[FakeAdapter] = []
         self.sent: list[tuple[str, str | None, str, list[str]]] = []
         self.asked: list[tuple[str, str, bool]] = []  # with whether it was begun before
+        self.written: list[Incoming] = []  # what can be fetched
+        self.direct: dict[str, str] = {}
+        self.closed: set[str | None] = set()  # conversations and threads that cannot be read
+        self.ahead = timedelta(0)  # of the clock here
         self.answers: list[Exception] = []  # to the next ones that are to be sent
 
     @property
@@ -72,10 +76,39 @@ class FakeAdapter:
                 raise one
             yield one
 
+    def now(self) -> datetime:
+        return datetime.now(UTC) + self.played.ahead
+
     async def fetch_since(
-        self, conversation: str, thread: str | None, after: str
+        self, conversation: str, thread: str | None, since: datetime
     ) -> Sequence[Incoming]:
-        return []
+        if {conversation, thread} & self.played.closed:
+            raise Refused("not_in_channel")
+        return [
+            one
+            for one in self.played.written
+            if (one.conversation, one.thread) == (conversation, thread) and one.sent_at >= since
+        ]
+
+    async def threads_with_replies(
+        self, conversation: str, since: datetime, begun_after: datetime
+    ) -> Sequence[str]:
+        began = {one.message: one.sent_at for one in self.played.written if one.thread is None}
+        return sorted(
+            {
+                one.thread
+                for one in self.played.written
+                if one.conversation == conversation
+                and one.thread is not None
+                and one.sent_at >= since
+                and began.get(one.thread, begun_after) > begun_after
+            }
+        )
+
+    async def direct_conversations(self, users: Sequence[str]) -> dict[str, str]:
+        if "direct" in self.played.closed:
+            raise Refused("missing_scope", "missing_scope (im:read)")
+        return {user: one for user, one in self.played.direct.items() if user in users}
 
     async def send(
         self,

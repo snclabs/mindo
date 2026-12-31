@@ -37,7 +37,7 @@ _SECONDS = 30.0
 _LONGEST_WAIT = 120.0
 _MOST_TRIES = 5
 _PAGE = 200
-_MOST_PAGES = 200
+_MOST_PAGES = 2_000
 # Slack splits a longer text at a place of its own choosing.
 _LONGEST_TEXT = 3_800
 _EVENT = "mindo_message"
@@ -55,6 +55,7 @@ SCOPES = (
     "files:write",
     "groups:history",
     "im:history",
+    "im:read",
     "reactions:write",
     "users:read",
 )
@@ -397,10 +398,14 @@ class Slack:
                 return
         raise NotConnected(f"{method}: there are more pages than are read")
 
+    def now(self) -> datetime:
+        return datetime.fromtimestamp(self._now(), UTC)
+
     async def fetch_since(
-        self, conversation: str, thread: str | None, after: str
+        self, conversation: str, thread: str | None, since: datetime
     ) -> Sequence[Incoming]:
-        method, given = "conversations.history", {"channel": conversation, "oldest": after}
+        oldest = f"{since.timestamp():.6f}"
+        method, given = "conversations.history", {"channel": conversation, "oldest": oldest}
         if thread is not None:
             method, given = "conversations.replies", {**given, "ts": thread}
         found: dict[str, Incoming] = {}
@@ -408,9 +413,33 @@ class Slack:
             message = await self._incoming({"type": "message", **one}, conversation)
             # The first message of a thread comes with every page of its replies.
             if message is not None and message.message is not None:
-                if _order(message.message) > _order(after):
+                if message.sent_at >= since:
                     found[message.message] = message
         return [found[number] for number in sorted(found, key=_order)]
+
+    async def threads_with_replies(
+        self, conversation: str, since: datetime, begun_after: datetime
+    ) -> Sequence[str]:
+        given = {"channel": conversation, "oldest": f"{begun_after.timestamp():.6f}"}
+        return [
+            str(one["ts"])
+            async for one in self._pages("conversations.history", given)
+            if one.get("latest_reply") and _when(str(one["latest_reply"])) >= since
+        ]
+
+    async def direct_conversations(self, users: Sequence[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        cursor = None
+        for _ in range(_MOST_PAGES):
+            given = {"types": "im", "limit": _PAGE, "cursor": cursor}
+            page = await self._call("conversations.list", given)
+            for one in page.get("channels") or []:
+                if one.get("user") in users:
+                    found[str(one["user"])] = str(one["id"])
+            cursor = (page.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
+        return found
 
     def _now(self) -> float:
         """The time as Slack has it, which is the one that messages are found by."""

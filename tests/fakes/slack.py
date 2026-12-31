@@ -13,7 +13,7 @@ BOT, APP = "xoxb-Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3", "xapp-1-Hf5Jg0SaQeUiZq9Kx7Lm2Pw4"
 TICKET = "ticket-Rt6Yb8Nc1Vd3Hf5J"
 SCOPES = (
     "app_mentions:read,channels:history,chat:write,files:read,files:write,groups:history,"
-    "im:history,reactions:write,users:read"
+    "im:history,im:read,reactions:write,users:read"
 )
 
 
@@ -32,6 +32,8 @@ class Slack:
         self.sockets: list[asyncio.Queue[Any]] = []
         self.acknowledged: list[str] = []
         self.page = 200
+        self.pace = 1  # seconds from one message to the next
+        self.direct = {"U1": "D1"}
         self.upload_answers: list[tuple[int, dict[str, str]]] = []
         self.no_metadata = False
         self.drops_files = False  # those that were uploaded and not shared yet
@@ -46,7 +48,7 @@ class Slack:
         self, text: str, channel: str = "C1", user: str = "U1", **more: Any
     ) -> dict[str, Any]:
         """Somebody writes a message. Gives it as it is kept."""
-        self._clock += 1
+        self._clock += self.pace
         kept = {
             "type": "message",
             "user": user,
@@ -54,7 +56,10 @@ class Slack:
             "ts": f"{self._clock}.000100",
             **more,
         }
-        self.messages.setdefault(channel, []).append(kept)
+        for one in self.messages.setdefault(channel, []):
+            if one["ts"] == more.get("thread_ts"):
+                one["latest_reply"] = kept["ts"]
+        self.messages[channel].append(kept)
         return kept
 
     def tell(self, message: dict[str, Any], channel: str = "C1", **more: Any) -> None:
@@ -159,6 +164,10 @@ class Slack:
             "messages": found[start : start + size],
             "response_metadata": {"next_cursor": following},
         }
+
+    def _conversations_list(self, given: dict[str, str]) -> dict[str, Any]:
+        assert given["types"] == "im"
+        return {"channels": [{"id": one, "user": user} for user, one in self.direct.items()]}
 
     def _conversations_history(self, given: dict[str, str]) -> dict[str, Any]:
         if given["channel"] not in self.messages:

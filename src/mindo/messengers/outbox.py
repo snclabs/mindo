@@ -21,7 +21,9 @@ async def register(
     Gives the number of each by the messenger and its ID there (or its name on screen).
     One that is not registered any more keeps its history and is not watched.
     """
-    await connection.execute("UPDATE conversations SET watch = false, report = false")
+    await connection.execute(
+        "UPDATE conversations SET watch = false, report = false WHERE kind <> 'dm'"
+    )
     numbers: dict[tuple[str, str], int] = {}
     on_screen: dict[tuple[str, str], int] = {}
     for messenger in messengers:
@@ -55,6 +57,11 @@ async def register(
                 numbers[messenger.name, one.id] = int(number)
             if one.screen_name is not None:
                 on_screen[messenger.name, one.screen_name] = int(number)
+    # Of one that is registered again later, what was written in between is not read.
+    await connection.execute(
+        "UPDATE cursors SET last_good_at = NULL FROM conversations c"
+        " WHERE c.id = conversation_id AND NOT c.watch"
+    )
     # An ID is what it is; a name on the screen may be the same as the ID of another.
     return on_screen | numbers
 
