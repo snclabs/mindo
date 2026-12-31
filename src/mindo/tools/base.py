@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from mindo.config.model import ActionClass
 from mindo.llm.base import ToolSpec
+from mindo.redact import Redactor
 
 Reversible = Literal["yes", "no", "unknown"]
 Decision = Literal["allow", "approval", "forbidden"]
@@ -20,13 +21,19 @@ Rule = Callable[[Mapping[str, Any], Any], ActionClass]
 
 @dataclass(frozen=True)
 class Tool:
-    """A tool as registered: what the LLM is told of it, its action class, and its work."""
+    """A tool as registered: what the LLM is told of it, its action class, and its work.
+
+    The work gives back what it has, as it is. Hiding the secrets in it and shortening it
+    is done by the registry, in one place for every tool. A tool that knows of a secret
+    the registry may not know (a key in the form it is sent in) brings a redactor for it.
+    """
 
     spec: ToolSpec
     action_class: ActionClass
     run: Run
     reversible: Reversible = "unknown"
     rule: Rule | None = None
+    redactor: Redactor | None = None
 
 
 @dataclass(frozen=True)

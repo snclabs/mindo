@@ -2,10 +2,13 @@
 
 import asyncio
 import base64
+import html
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 import pytest
@@ -40,6 +43,9 @@ ENDPOINTS = [
     {"method": "GET", "path": "/korean"},
     {"method": "POST", "path": "/orders/{id}"},
     {"method": "POST", "path": "/orders/{id}/refund"},
+    {"method": "GET", "path": "/plans"},
+    {"method": "GET", "path": "/rows"},
+    {"method": "GET", "path": "/page"},
 ]
 AUTH: dict[str, dict[str, str]] = {
     "bearer": {"type": "bearer", "token": "${ORDERS_KEY}"},
@@ -368,7 +374,7 @@ async def test_ac_004_2_long_answer_is_cut_and_says_so() -> None:
 
     assert outcome.status == "done"
     assert outcome.content.startswith('{"status": 200, "body": "0123456789012345678901234567890')
-    assert outcome.content.endswith("\n(cut: the first 20000 of 300027 characters)")
+    assert outcome.content.endswith("\n(cut: the first 20000 characters of a longer text)")
     assert len(outcome.content) < 20_100
 
 
@@ -386,7 +392,7 @@ async def test_ac_014_1_key_is_hidden_where_a_long_answer_is_cut(kind: str) -> N
         outcome = await registry.call("api.orders.GET /anything", {"query": {"pad": "A" * filler}})
         assert outcome.status == "done"
         assert not any(carried[:size] in outcome.content for size in range(8, len(carried) + 1))
-        were_cut += "(cut: the first 20000 of" in outcome.content
+        were_cut += "(cut: the first 20000 characters" in outcome.content
     # The shortest of these answers end after the key and whole; the longest are cut
     # before it. In between, the cut falls on every place within the key.
     whole = await registry.call("api.orders.GET /anything", {})
@@ -545,10 +551,8 @@ def test_ac_004_1_endpoint_written_twice_is_refused() -> None:
 
 # What the value is sent as: written out here, not worked out the way the code does.
 TAKEN_LITERALLY = [
-    (f"%2F%2F{ELSEWHERE}", f"%252F%252F{ELSEWHERE}"),
     (f"@{ELSEWHERE}", f"%40{ELSEWHERE}"),
     (f"x@{ELSEWHERE}:443", f"x%40{ELSEWHERE}%3A443"),
-    ("..%2f..%2fadmin", "..%252f..%252fadmin"),
     ("1?admin=true", "1%3Fadmin%3Dtrue"),
     ("1#fragment", "1%23fragment"),
     ("1;drop", "1%3Bdrop"),
@@ -556,6 +560,15 @@ TAKEN_LITERALLY = [
     ("...", "..."),
     ("a.b-c_d~e", "a.b-c_d~e"),
     (42, "42"),
+    ("100%", "100%25"),
+    ("50%off", "50%25off"),
+    ("x%y", "x%25y"),
+    ("C%23", "C%2523"),
+    ("%EA%B0%80", "%25EA%25B0%2580"),
+    ("a%20b", "a%2520b"),
+    ("report.v1.final", "report.v1.final"),
+    ("me@example.com", "me%40example.com"),
+    ("0f8fad5b-d9cb-469f-a165-70867728950e", "0f8fad5b-d9cb-469f-a165-70867728950e"),
 ]
 
 
@@ -582,6 +595,26 @@ NO_PART_OF_A_PATH = [
     "..;x",
     ";x",
     "5/refund",
+    "5%2Frefund",
+    "5%252Frefund",
+    "5%5Crefund",
+    "%2e%2e",
+    "..%2f..%2fadmin",
+    # With bytes in it that are no text once an escape is undone: a server may put a mark
+    # there or leave them out, and reads the rest of the value all the same.
+    "5%2Frefund%25FF",
+    "x%25FF%2F..%2F..%2Fadmin%2Fkeys",
+    "5%5Crefund%25FF",
+    "%2e%2e%25FF",
+    "%c0%ae%c0%ae",
+    "%C0%AF",
+    "%ea%b0",
+    # Escapes that only some servers undo.
+    chr(0xFF05) + "2F",
+    "5%u002frefund",
+    "%25u002e%25u002e",
+    f"%2F%2F{ELSEWHERE}",
+    "5" + chr(0xFF0F) + "refund",
     f"//{ELSEWHERE}/steal",
     "../../admin/keys",
     "1/../../admin",
@@ -932,3 +965,351 @@ def test_ac_004_1_openapi_file_that_is_too_large_is_refused(tmp_path: Path) -> N
         api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
 
     assert "larger than 5 MB" in str(refusal.value)
+
+
+@pytest.mark.ac("AC-004-1")
+@pytest.mark.parametrize("kind", ["bearer", "header", "basic"])
+async def test_ac_004_1_answer_keeps_its_ordinary_words(kind: str) -> None:
+    # Only the key is hidden: not "Bearer" or "Basic", which an answer may well hold.
+    registry = registry_of(registered(auth=AUTH[kind]), RecordingApi())
+
+    assert await result_of(registry, "GET /plans") == {
+        "status": 200,
+        "body": {"token_type": "Bearer", "plan": "Basic", "note": "Basically fine. mindo may."},
+    }
+
+
+@pytest.mark.ac("AC-004-1")
+async def test_ac_004_1_call_says_what_is_calling() -> None:
+    fake = RecordingApi()
+    registry = registry_of(registered(), fake)
+
+    await registry.call("api.orders.GET /echo", {})
+    await registry.call("api.orders.POST /orders", {"body": {}})
+
+    for seen in fake.seen:
+        assert seen.headers["user-agent"].startswith("mindo/")
+        assert seen.headers["accept"] == "*/*"
+        assert seen.headers["host"] == HOST
+
+
+@pytest.mark.ac("AC-004-2")
+async def test_ac_004_2_large_answer_does_not_hold_everything_up() -> None:
+    # Sixty thousand rows, about three million characters, with secrets registered.
+    registry = Registry(Redactor([KEY, *(f"another-secret-{number:02}" for number in range(10))]))
+    for tool in api_tools(registered(), transport=RecordingApi().transport()):
+        registry.add(tool)
+    started = time.monotonic()
+
+    outcome = await registry.call("api.orders.GET /rows", {})
+
+    assert time.monotonic() - started < 3
+    assert outcome.content.startswith('{"status": 200, "body": [{"id": 0, "state": "paid"')
+    assert outcome.content.endswith("(cut: the first 20000 characters of a longer text)")
+
+
+NAMED_LIKE_RULES = """\
+openapi: 3.0.3
+paths:
+  /orders:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                nullable: {type: boolean}
+                exclusiveMinimum: {type: boolean}
+                state: {type: string, enum: [open, paid, sent, done], nullable: true}
+                items:
+                  type: array
+                  items: {type: integer, minimum: 1, exclusiveMinimum: true}
+"""
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_names_in_an_openapi_file_are_not_taken_for_rules(tmp_path: Path) -> None:
+    (tmp_path / "orders-openapi.yaml").write_text(NAMED_LIKE_RULES, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    body = tool.spec.parameters["properties"]["body"]
+    assert set(body["properties"]) == {"nullable", "exclusiveMinimum", "state", "items"}
+    assert body["properties"]["nullable"] == {"type": "boolean"}
+    assert body["properties"]["state"] == {
+        "type": ["string", "null"],
+        "enum": ["open", "paid", "sent", "done"],
+    }
+    assert body["properties"]["items"]["items"] == {"type": "integer", "exclusiveMinimum": 1}
+    given = '{"body": {"nullable": true, "exclusiveMinimum": false, "state": "done", "items": [2]}}'
+    reply = Reply(Message("assistant", "", (ToolCall("c", tool.spec.name, given),)), "tool_calls")
+    assert check_calls(reply, [tool.spec])[0].problem is None
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_rules_too_many_to_carry_become_anything_not_half_of_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mindo.tools.api._MOST_RULES", 10)
+    (tmp_path / "orders-openapi.yaml").write_text(NAMED_LIKE_RULES, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    # Cut off in the middle, the list of states would have held things that are no state.
+    assert tool.spec.parameters["properties"]["body"] == {}
+
+
+GIVEN_BY_POINTER = """\
+openapi: 3.0.3
+paths:
+  /orders:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/State'
+      requestBody:
+        $ref: '#/components/requestBodies/Order'
+components:
+  parameters:
+    State:
+      name: state
+      in: query
+      required: true
+      schema: {type: string, enum: [open, paid, sent, done]}
+  requestBodies:
+    Order:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              state: {type: string, enum: [open, paid, sent, done]}
+              count: {type: integer, minimum: 1}
+"""
+STATE = {"type": "string", "enum": ["open", "paid", "sent", "done"]}
+ORDER = {
+    "type": "object",
+    "properties": {"state": STATE, "count": {"type": "integer", "minimum": 1}},
+}
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_parameter_and_body_given_by_a_pointer_are_read(tmp_path: Path) -> None:
+    (tmp_path / "orders-openapi.yaml").write_text(GIVEN_BY_POINTER, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    assert tool.spec.parameters == {
+        "type": "object",
+        "properties": {
+            "query": {"type": "object", "properties": {"state": STATE}, "required": ["state"]},
+            "body": ORDER,
+        },
+        "required": ["body"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.ac("AC-004-1")
+@pytest.mark.parametrize("most", range(1, 40))
+def test_ac_004_1_rules_are_carried_whole_or_not_at_all_wherever_the_limit_falls(
+    most: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mindo.tools.api._MOST_RULES", most)
+    (tmp_path / "orders-openapi.yaml").write_text(GIVEN_BY_POINTER, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    # Never some of them: a list of states cut off in the middle would refuse "done".
+    properties = tool.spec.parameters["properties"]
+    assert properties["query"]["properties"]["state"] in ({}, STATE)
+    assert properties["query"]["required"] == ["state"]
+    assert properties["body"] in ({}, ORDER)
+    assert tool.spec.parameters["required"] == ["body"]
+
+
+POINTERS_THAT_LEAD_NOWHERE = """\
+openapi: 3.0.3
+paths:
+  /orders:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/A'
+        - $ref: 'https://elsewhere.example.com/parameters.yaml#/State'
+        - $ref: '#/components/parameters/Missing'
+      requestBody:
+        $ref: '#/components/requestBodies/Itself'
+components:
+  parameters:
+    A: {$ref: '#/components/parameters/B'}
+    B: {$ref: '#/components/parameters/A'}
+  requestBodies:
+    Itself: {$ref: '#/components/requestBodies/Itself'}
+"""
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_pointer_that_leads_nowhere_leaves_the_tool_usable(tmp_path: Path) -> None:
+    (tmp_path / "orders-openapi.yaml").write_text(POINTERS_THAT_LEAD_NOWHERE, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    assert tool.spec.parameters == {
+        "type": "object",
+        "properties": {"query": {"type": "object"}, "body": {}},
+        "additionalProperties": False,
+    }
+
+
+RULES_IN_A_LIST = """\
+openapi: 3.0.3
+paths:
+  /orders:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - type: object
+                  properties:
+                    count: {type: integer, minimum: 1, exclusiveMinimum: true, nullable: true}
+"""
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_rules_inside_a_list_of_rules_are_made_usable_too(tmp_path: Path) -> None:
+    (tmp_path / "orders-openapi.yaml").write_text(RULES_IN_A_LIST, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    (tool,) = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    def problem_of(count: str) -> str | None:
+        call = ToolCall("c", tool.spec.name, '{"body": {"count": ' + count + "}}")
+        reply = Reply(Message("assistant", "", (call,)), "tool_calls")
+        return check_calls(reply, [tool.spec])[0].problem
+
+    count = tool.spec.parameters["properties"]["body"]["allOf"][0]["properties"]["count"]
+    assert count == {"type": ["integer", "null"], "exclusiveMinimum": 1}
+    assert problem_of("2") is None
+    assert problem_of("null") is None
+    assert problem_of("1") is not None
+
+
+def masked_page(written: str) -> str:
+    return f"<html><body><p>bad credentials: {written}</p></body></html>"
+
+
+def masked_xml(written: str) -> str:
+    return f"<error><detail>bad credentials: {written}</detail></error>"
+
+
+# How an API may repeat what it was sent: the kind of answer, the answer for a secret,
+# and what of it reaches the LLM.
+REPEATED: dict[str, tuple[str, Callable[[str], str], Callable[[str], Any]]] = {
+    "a page": (
+        "text/html; charset=utf-8",
+        lambda secret: masked_page(html.escape(secret)),
+        lambda secret: masked_page("***"),
+    ),
+    "xml": (
+        "application/xml",
+        lambda secret: masked_xml(xml_escape(secret)),
+        lambda secret: masked_xml("***"),
+    ),
+    "a field that holds a page": (
+        "application/json",
+        lambda secret: json.dumps({"error": "denied", "page": f"<p>{html.escape(secret)}</p>"}),
+        lambda secret: {"error": "denied", "page": "<p>***</p>"},
+    ),
+    "a field that holds json": (
+        "application/json",
+        lambda secret: json.dumps({"error": "denied", "sent": json.dumps({"password": secret})}),
+        lambda secret: {"error": "denied", "sent": '{"password": "***"}'},
+    ),
+    "a field": (
+        "application/json",
+        lambda secret: json.dumps({"error": "denied", "password": secret}),
+        lambda secret: {"error": "denied", "password": "***"},
+    ),
+    "text": (
+        "text/plain; charset=utf-8",
+        lambda secret: f"bad credentials: {secret}",
+        lambda secret: "bad credentials: ***",
+    ),
+    "text, as Python shows it": (
+        "text/plain; charset=utf-8",
+        lambda secret: f"bad credentials: {secret!r}",
+        lambda secret: f"bad credentials: {repr(secret)[0]}***{repr(secret)[-1]}",
+    ),
+}
+PASSWORDS = [
+    KEY,
+    'Zq9"Kx7\\Lm2Pw4-vT8',
+    'p@ss/w+rd "1"=\\x&<y>\'z~%41 é키😀\t!',
+    "CORP\\svc-mindo:Winter2026",
+    "Tr&de\\Mark-2026x",
+    'Lm2<Pw4"vT8-Kx7q',
+]
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("known_to", ["the tool alone", "the registry alone"])
+@pytest.mark.parametrize("repeated", REPEATED)
+async def test_ac_014_1_secret_that_an_api_repeats_is_hidden_however_it_wrote_it(
+    repeated: str, known_to: str
+) -> None:
+    # A password with a quote or a backslash, repeated in a page: escaped once by the API
+    # and once more when the answer is written out for the LLM.
+    kind, answer, reaches_the_llm = REPEATED[repeated]
+    for secret in PASSWORDS:
+        fake = RecordingApi(page=answer(secret).encode(), page_kind=kind)
+        if known_to == "the tool alone":
+            auth = {"type": "basic", "username": "mindo", "password": "${ORDERS_KEY}"}
+            registry = Registry(Redactor([]))
+        else:
+            auth = {"type": "none"}
+            registry = Registry(Redactor([secret]))
+        api = Api.model_validate(
+            {
+                "name": "orders",
+                "base_url": f"https://{HOST}",
+                "auth": auth,
+                "endpoints": [{"method": "GET", "path": "/page"}],
+                "default_class": "read",
+            },
+            context={"env": {"ORDERS_KEY": secret}},
+        )
+        for tool in api_tools(api, transport=fake.transport()):
+            registry.add(tool)
+
+        outcome = await registry.call("api.orders.GET /page", {})
+
+        assert outcome.status == "done"
+        assert json.loads(outcome.content) == {"status": 401, "body": reaches_the_llm(secret)}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("kind", ["bearer", "header", "basic"])
+async def test_ac_014_1_key_is_hidden_in_a_long_answer_by_the_tool_that_carries_it(
+    kind: str,
+) -> None:
+    # The registry knows no secret here. What the tool carries, it brings a redactor for.
+    page = f"sent with {ARRIVES[kind][1]} " + "and so on " * 40_000
+    fake = RecordingApi(page=page.encode(), page_kind="text/plain")
+    registry = Registry(Redactor([]))
+    for tool in api_tools(registered(auth=AUTH[kind]), transport=fake.transport()):
+        registry.add(tool)
+
+    outcome = await registry.call("api.orders.GET /page", {})
+
+    assert outcome.content.startswith('{"status": 401, "body": "sent with *** and so on and')
+    assert outcome.content.endswith("(cut: the first 20000 characters of a longer text)")
+    assert not any(part in outcome.content for part in ARRIVES[kind][1].split()[-1:])

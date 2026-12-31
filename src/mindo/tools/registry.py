@@ -1,7 +1,6 @@
 """The registry of tools, and the one way a tool is run."""
 
 import inspect
-import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,39 +16,22 @@ _LONGEST_NAME = 80
 _LONGEST_RESULT = 20_000
 
 
-def _cut(shown: str) -> str:
-    """The text, shortened if it is too long for the LLM.
-
-    A result is shortened here and nowhere else, after the secrets in it are hidden. A
-    tool that cut its own result could cut through a secret, and half a secret is not
-    recognised any more.
-    """
-    if len(shown) <= _LONGEST_RESULT:
-        return shown
-    cut = f"(cut: the first {_LONGEST_RESULT} of {len(shown)} characters)"
-    return f"{shown[:_LONGEST_RESULT]}\n{cut}"
-
-
-def _text(result: Any) -> str:
-    """What a tool gave back, as text for the LLM."""
-    if result is None:
-        return ""
-    if isinstance(result, str):
-        return result
-    return json.dumps(result, ensure_ascii=False, default=str)
-
-
 class Registry:
     """Every tool mindo has. A tool is run through call() and in no other way."""
 
     def __init__(self, redactor: Redactor) -> None:
         self._redactor = redactor
         self._tools: dict[str, Tool] = {}
+        # For the tools that bring a redactor of their own: one that hides both its
+        # secrets and the registry's.
+        self._joined: dict[Redactor, Redactor] = {}
 
     def add(self, tool: Tool) -> None:
         """Register a tool. A name that is taken is refused: the tool that has it stays."""
         if tool.spec.name in self._tools:
             raise ValueError(f"a tool named {tool.spec.name} is registered already")
+        if tool.redactor is not None and tool.redactor not in self._joined:
+            self._joined[tool.redactor] = self._redactor.also(tool.redactor)
         self._tools[tool.spec.name] = tool
 
     def specs(self, *, forbidden_too: bool = False) -> list[ToolSpec]:
@@ -65,9 +47,33 @@ class Registry:
             if forbidden_too or tool.action_class != "forbidden"
         ]
 
-    def _failure(self, error: BaseException) -> str:
+    def _shown(self, result: Any, redactor: Redactor) -> str:
+        """What a tool gave back as the LLM gets it: text as it is and anything else as
+        JSON, its secrets hidden, and shortened if it is long.
+
+        A result is made ready here and nowhere else, in this order. The secrets are
+        hidden in each text of it before anything is written as JSON: written first, a
+        secret that came encoded would be encoded twice over and not be recognised. And
+        it is shortened only after they are hidden: a cut through a secret leaves half
+        of one, which is not recognised either.
+        """
+        if not isinstance(result, str | Mapping | list | tuple):
+            # One value: a number, bytes, or an object that only str() can show.
+            result = redactor.data(result)
+        if result is None:
+            return ""
+        if isinstance(result, str):
+            shown = redactor.head(result, _LONGEST_RESULT + 1)
+        else:
+            shown = redactor.written(result, _LONGEST_RESULT + 1)
+        if len(shown) <= _LONGEST_RESULT:
+            return shown
+        cut = f"(cut: the first {_LONGEST_RESULT} characters of a longer text)"
+        return f"{shown[:_LONGEST_RESULT]}\n{cut}"
+
+    def _failure(self, error: BaseException, redactor: Redactor) -> str:
         try:
-            return _cut(self._redactor.text(f"{type(error).__name__}: {error}"))
+            return self._shown(f"{type(error).__name__}: {error}", redactor)
         except Exception:
             return type(error).__name__  # an error that cannot even be printed
 
@@ -96,6 +102,7 @@ class Registry:
             return Outcome("unknown_tool", f'No tool is named "{shown}".')
         if tool.action_class == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)  # whatever the arguments are
+        redactor = self._redactor if tool.redactor is None else self._joined[tool.redactor]
         try:
             # The arguments are written down once, as JSON. What is judged, described,
             # approved and run is that one writing of them: they cannot be changed under
@@ -110,7 +117,7 @@ class Registry:
         if decision == "approval":
             try:
                 mark = fingerprint(name, arguments)
-                what = self._redactor.text(describe(name, arguments))
+                what = redactor.text(describe(name, arguments))
             except Exception as error:
                 # Arguments nested so deep that they can be read but not written out.
                 return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
@@ -121,9 +128,9 @@ class Registry:
             if inspect.isawaitable(result):
                 result = await result
         except Exception as error:
-            return Outcome("failed", self._failure(error))
+            return Outcome("failed", self._failure(error, redactor))
         try:
-            shown = _cut(self._redactor.text(_text(self._redactor.data(result))))
+            shown = self._shown(result, redactor)
         except Exception:
             # The tool has done its work. Calling that a failure would have it done again.
             shown = _NOT_SHOWN

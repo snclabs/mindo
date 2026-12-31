@@ -19,6 +19,7 @@ import httpx
 import yaml
 from jsonschema.validators import validator_for
 
+from mindo import __version__
 from mindo.config.model import Api, ApiAuth
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
@@ -30,6 +31,8 @@ _WITH_BODY = ("POST", "PUT", "PATCH")
 _REDIRECTS = (301, 302, 303, 307, 308)
 _VARIABLE = re.compile(r"\{([^{}/]+)\}")
 _CHARSET = re.compile(r"charset\s*=\s*\"?([\w.:-]+)", re.IGNORECASE)
+# An escape that some older servers undo besides the usual one: "%u002f" for "/".
+_OLD_ESCAPE = re.compile("%u([0-9a-fA-F]{4})")
 _PORTS = {"http": 80, "https": 443}
 _CONNECT_SECONDS = 10.0
 _SECONDS = 60.0
@@ -40,6 +43,13 @@ _DEEPEST_REFERENCE = 30
 _MOST_RULES = 20_000
 _ANY_TEXT = {"type": ["string", "integer"]}
 _BOUNDS = (("exclusiveMinimum", "minimum"), ("exclusiveMaximum", "maximum"))
+# The words of a schema under which more rules stand: one schema, schemas by name, or a
+# list of schemas.
+_RULES = ("items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames")
+_RULES_BY_NAME = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_RULES_IN_A_LIST = ("allOf", "anyOf", "oneOf", "prefixItems")
+# Sent with every call. Some APIs refuse a call that does not say what is calling.
+_ALWAYS = {"User-Agent": f"mindo/{__version__}", "Accept": "*/*"}
 
 
 class ApiSetupError(Exception):
@@ -135,22 +145,54 @@ def _resolved(
         }
     if not pointer.startswith("#/") or pointer in inside or depth > _DEEPEST_REFERENCE:
         return {}
-    target = document
-    for step in pointer[2:].split("/"):
-        step = step.replace("~1", "/").replace("~0", "~")
-        target = target.get(step) if isinstance(target, dict) else None
+    target = _at(pointer, document)
     if target is None:
         return {}
     return _resolved(target, document, left, depth + 1, (*inside, pointer))
 
 
+def _at(pointer: str, document: Any) -> Any:
+    """What a pointer into the file points to; None when nothing is there."""
+    target = document
+    for step in pointer[2:].split("/"):
+        step = step.replace("~1", "/").replace("~0", "~")
+        target = target.get(step) if isinstance(target, dict) else None
+    return target
+
+
+def _itself(described: Any, document: Any) -> Any:
+    """A parameter or a body where a pointer may stand for it; None when it is not there.
+
+    Only the pointer is followed. The rules inside are left to _rules(), which takes all
+    of them or none: followed here as well, they could be cut off part of the way
+    without anyone noticing.
+    """
+    followed: set[str] = set()
+    while isinstance(described, dict) and isinstance(described.get("$ref"), str):
+        pointer = described["$ref"]
+        if not pointer.startswith("#/") or pointer in followed:
+            return None
+        followed.add(pointer)
+        described = _at(pointer, document)
+    return described
+
+
 def _as_json_schema(rules: Any) -> Any:
-    """Rules written for OpenAPI 3.0, in the words of JSON Schema."""
-    if isinstance(rules, list):
-        return [_as_json_schema(item) for item in rules]
+    """Rules written for OpenAPI 3.0, in the words of JSON Schema.
+
+    Only where rules stand: the names of properties and the values of an enum are what
+    they are, whatever they are called.
+    """
     if not isinstance(rules, dict):
         return rules
-    written = {key: _as_json_schema(value) for key, value in rules.items()}
+    written = dict(rules)
+    for key, value in rules.items():
+        if key in _RULES_BY_NAME and isinstance(value, dict):
+            written[key] = {name: _as_json_schema(inner) for name, inner in value.items()}
+        elif key in _RULES_IN_A_LIST and isinstance(value, list):
+            written[key] = [_as_json_schema(inner) for inner in value]
+        elif key in _RULES:
+            written[key] = _as_json_schema(value)
     for exclusive, bound in _BOUNDS:
         # 3.0 says "exclusive: true" beside the bound; JSON Schema gives the bound itself.
         if isinstance(written.get(exclusive), bool):
@@ -164,9 +206,10 @@ def _as_json_schema(rules: Any) -> Any:
 def _rules(schema: Any, document: Any) -> Any:
     """Rules of an OpenAPI file as a tool can carry them; anything goes where they cannot
     be applied (the API checks what it is sent in any case)."""
-    rules = _as_json_schema(_resolved(schema, document, [_MOST_RULES]))
-    if not isinstance(rules, dict):
-        return {}
+    left = [_MOST_RULES]
+    rules = _as_json_schema(_resolved(schema, document, left))
+    if not isinstance(rules, dict) or left[0] < 0:
+        return {}  # rules cut off part of the way would not be the rules any more
     try:
         validator_for(rules).check_schema(rules)
     except Exception:
@@ -186,7 +229,7 @@ def _operation(
         *(own if isinstance(own, list) else []),
     ]
     for parameter in declared:
-        parameter = _resolved(parameter, document, [_MOST_RULES])
+        parameter = _itself(parameter, document)
         if not isinstance(parameter, dict) or not isinstance(parameter.get("name"), str):
             continue
         rules = _rules(parameter.get("schema"), document)
@@ -201,7 +244,7 @@ def _operation(
         query["properties"] = in_query
     if needed:
         query["required"] = needed
-    asked = _resolved(operation.get("requestBody"), document, [_MOST_RULES])
+    asked = _itself(operation.get("requestBody"), document)
     content = asked.get("content") if isinstance(asked, dict) else None
     as_json = content.get("application/json") if isinstance(content, dict) else None
     body = None
@@ -264,14 +307,26 @@ def _one_part(value: Any) -> str | None:
     A value with "/" or a backslash is refused, not escaped: a server that undoes the
     escape before it looks for the endpoint would take the call to another endpoint, one
     that may be registered as forbidden. So is one that a server could read as "." or
-    "..", and one with characters that end a line.
+    "..", and one with characters that end a line. The value is judged as it is and as a
+    lenient server may read it: escapes in it undone, characters that only look
+    different taken for the usual ones.
     """
     if isinstance(value, bool) or not isinstance(value, str | int):
         return None
     text = str(value)
-    unfit = any(char in "/\\" or unicodedata.category(char) in ("Cc", "Cs") for char in text)
-    if unfit or text.split(";")[0] in ("", ".", ".."):
-        return None
+    readings = [text]
+    # Bytes that are no text when an escape is undone: one server puts a mark there,
+    # another leaves them out. Neither reading may stop the others from being looked at.
+    for stray_bytes in ("replace", "ignore"):
+        reading = text
+        for _ in range(2):
+            reading = _OLD_ESCAPE.sub(lambda found: chr(int(found.group(1), 16)), reading)
+            reading = unicodedata.normalize("NFKC", unquote(reading, errors=stray_bytes))
+            readings.append(reading)
+    for reading in readings:
+        unfit = any(c in "/\\" or unicodedata.category(c) in ("Cc", "Cs") for c in reading)
+        if unfit or reading.split(";")[0] in ("", ".", ".."):
+            return None
     return quote(text, safe="")
 
 
@@ -307,6 +362,12 @@ def _answer(status: int, headers: httpx.Headers, raw: bytes) -> dict[str, Any]:
     return {"status": status, "body": f"({len(raw)} bytes of {said})"}
 
 
+def _said(error: Exception) -> str:
+    """An error in a sentence: its kind, and what it says if it says anything."""
+    words = str(error).strip().rstrip(".")
+    return f"{type(error).__name__}: {words}." if words else f"{type(error).__name__}."
+
+
 class _Caller:
     """Makes the calls of one API."""
 
@@ -320,12 +381,13 @@ class _Caller:
         )
         self._prefix = base.path.rstrip("/")
         self._key = _key_headers(api.auth)
-        # What carries the key is hidden in whatever comes back, also where the redactor
-        # of the registry would not know it: a short password inside a Basic header.
-        carried = [part for value in self._key.values() for part in (value, *value.split())]
+        # The key is hidden in whatever comes back, also where the redactor of the registry
+        # would not know it: a short password inside a Basic header. The key and nothing
+        # else: not the word "Bearer" or "Basic" in front of it.
+        carried = [part for value in self._key.values() for part in (value, value.split()[-1])]
         if api.auth.password is not None:
             carried.append(api.auth.password.reveal())
-        self._own = Redactor(carried)
+        self.own = Redactor(carried)
         self._http = httpx.AsyncClient(
             transport=transport, timeout=httpx.Timeout(_SECONDS, connect=_CONNECT_SECONDS)
         )
@@ -371,7 +433,7 @@ class _Caller:
                 headers["Content-Type"] = "application/json"
             # Built here and not by the client, which would add the cookies it has kept:
             # a cookie from one answer is not carried to another call or another address.
-            request = httpx.Request(method, url, headers=headers, content=content)
+            request = httpx.Request(method, url, headers={**_ALWAYS, **headers}, content=content)
             status, answered, raw = await self._exchange(request)
             location = answered.get("location")
             if status not in _REDIRECTS or not location:
@@ -379,14 +441,17 @@ class _Caller:
             url = url.join(location)
             if url.scheme not in _PORTS or not url.host:
                 # A file, or anything else that is not a web address, is not gone to.
-                return {"error": "redirects", "detail": "redirected to what is not a web address"}
+                return {"error": "redirects", "detail": "redirected to what is not a web address."}
             # As a browser does: after "see other", and after a POST that was moved, look.
             if status == 303 or (status in (301, 302) and method == "POST"):
                 method, content = ("HEAD" if method == "HEAD" else "GET"), None
-        return {"error": "redirects", "detail": f"redirected more than {_MOST_REDIRECTS} times"}
+        return {"error": "redirects", "detail": f"redirected more than {_MOST_REDIRECTS} times."}
 
     async def call(self, endpoint: _Endpoint, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """Call the endpoint. Whatever comes of it is given back, not raised."""
+        """Call the endpoint. Whatever comes of it is given back, not raised.
+
+        As it came: the key is hidden in it by the registry, which has self.own for that.
+        """
         given = arguments.get("path")
         parts: dict[str, str] = {}
         for name in _VARIABLE.findall(endpoint.path):
@@ -418,15 +483,14 @@ class _Caller:
             async with asyncio.timeout(_SECONDS):
                 result = await self._follow(endpoint.method, url, content)
         except (TimeoutError, httpx.TimeoutException) as error:
-            result = {"error": "timeout", "detail": f"{type(error).__name__}: {error}."}
+            result = {"error": "timeout", "detail": _said(error)}
         except _TooLong:
             result = {"error": "too_long", "detail": "the answer is longer than can be read."}
         except Exception as error:
-            result = {"error": "network", "detail": f"{type(error).__name__}: {error}."}
+            result = {"error": "network", "detail": _said(error)}
         if "error" in result:
             result["detail"] += unsure
-        hidden: dict[str, Any] = self._own.data(result)
-        return hidden
+        return result
 
 
 def api_tools(
@@ -477,5 +541,5 @@ def api_tools(
             return await caller.call(endpoint, arguments)
 
         spec = ToolSpec(f"api.{api.name}.{endpoint.key}", endpoint.description, endpoint.parameters)
-        tools.append(Tool(spec, action_class, run, reversible))
+        tools.append(Tool(spec, action_class, run, reversible, redactor=caller.own))
     return tools

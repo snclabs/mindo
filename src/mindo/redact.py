@@ -111,8 +111,10 @@ def _in_entities(char: str) -> str:
     ways = [] if char == "&" else [re.escape(char)]
     if char in _ENTITIES:
         ways.append(f"&{_ENTITIES[char]};")
-    ways.append(f"&#0*{code};")
-    ways.append(f"&#[xX]0*{_hex(format(code, 'x'))};")
+    # Up to eight zeros in front. Without a bound a secret could be written as long as
+    # one likes, and head() counts on how far a secret can reach.
+    ways.append(f"&#0{{0,8}}{code};")
+    ways.append(f"&#[xX]0{{0,8}}{_hex(format(code, 'x'))};")
     return f"(?:{'|'.join(ways)})"
 
 
@@ -231,47 +233,160 @@ def _widened(text: str, start: int, end: int) -> tuple[int, int]:
     return (before.start() if before else start, after.end() if after else end)
 
 
+def _masked(text: str, places: list[tuple[int, int]]) -> str:
+    """The text with each of the places, given in order, replaced by the mask."""
+    if not places:
+        return text
+    hidden = [list(places[0])]
+    for start, end in places[1:]:
+        if start <= hidden[-1][1]:  # places that overlap or touch share one mask
+            hidden[-1][1] = max(hidden[-1][1], end)
+        else:
+            hidden.append([start, end])
+    shown: list[str] = []
+    done = 0
+    for start, end in hidden:
+        shown += (text[done:start], MASK)
+        done = end
+    shown.append(text[done:])
+    return "".join(shown)
+
+
+def _as_key(key: Any) -> str:
+    """A key of a mapping as JSON writes it.
+
+    JSON has its own way with a key that is a number, and refuses one that is neither
+    text nor a number; json.dumps is asked, so that it is done as json.dumps does it.
+    """
+    return json.dumps({key: 0}, ensure_ascii=False)[1:-4]  # without "{" and ": 0}"
+
+
 class Redactor:
     """Replaces every registered secret with a mask, in text and in nested data."""
 
-    __slots__ = ("_count", "_needles")
+    __slots__ = ("_known", "_needles", "_reach", "_shortest")
 
     def __init__(self, secrets: Iterable[str]) -> None:
-        known = {secret for secret in secrets if secret.strip()}
+        self._known = frozenset(secret for secret in secrets if secret.strip())
         packed: dict[str, bool] = {}
         encodings: dict[str, dict[_Spell, None]] = {}
-        for secret in known:
+        for secret in self._known:
             for text, is_packed, spells in _forms(secret):
                 packed[text] = packed.get(text, False) or is_packed
                 encodings.setdefault(text, {}).update(dict.fromkeys(spells))
-        self._count = len(known)
         self._needles = tuple(_Needle(text, packed[text], encodings[text]) for text in packed)
+        # The most characters a secret can take up as an encoding writes it: no way of
+        # writing one character is longer than 20 (four bytes, each as "%25XX"), and
+        # base64 is widened by a few characters on either side.
+        self._reach = max((24 * len(needle.text) + 16 for needle in self._needles), default=0)
+        # And the fewest: every way of writing a character takes one character at least.
+        self._shortest = min((len(needle.text) for needle in self._needles), default=0)
 
     def __repr__(self) -> str:
-        return f"Redactor({self._count} secrets)"
+        return f"Redactor({len(self._known)} secrets)"
 
-    def text(self, text: str) -> str:
-        """The text with every secret in it replaced by the mask."""
-        places = sorted(
+    def also(self, other: Redactor) -> Redactor:
+        """A redactor that hides what either of the two hides.
+
+        One redactor for all of the secrets, not one after the other: where two secrets
+        overlap in a text, the first mask would leave the rest of the second standing.
+        """
+        return Redactor(self._known | other._known)
+
+    def _places(self, text: str) -> list[tuple[int, int]]:
+        """Where secrets stand in the text, in order."""
+        if len(text) < self._shortest:
+            return []  # most of what a tool gives back is short words and numbers
+        return sorted(
             _widened(text, *place) if needle.packed else place
             for needle in self._needles
             for place in needle.places(text)
         )
-        if not places:
-            return text
-        hidden = [list(places[0])]
-        for start, end in places[1:]:
-            if start <= hidden[-1][1]:  # places that overlap or touch share one mask
-                hidden[-1][1] = max(hidden[-1][1], end)
-            else:
-                hidden.append([start, end])
-        shown: list[str] = []
-        done = 0
-        for start, end in hidden:
-            shown += (text[done:start], MASK)
-            done = end
-        shown.append(text[done:])
-        return "".join(shown)
+
+    def text(self, text: str) -> str:
+        """The text with every secret in it replaced by the mask."""
+        return _masked(text, self._places(text))
+
+    def head(self, text: str, limit: int) -> str:
+        """The first characters of text(text), at most limit of them.
+
+        This is how a long text is shortened: the secrets are hidden first and the cut
+        comes after, so that no part of a secret is left at the cut. It does not go
+        through all of the text to get there.
+        """
+        return self._head(lambda size: text[:size], limit)
+
+    def written(self, value: Any, limit: int) -> str:
+        """The first characters of the value written as JSON, at most limit of them.
+
+        The secrets are hidden in each text inside the value before it is written, and
+        once more in what was written. Before, because writing a text as JSON encodes it
+        once more: a secret that came encoded already, as in a page, would then be
+        encoded twice over, and is not looked for in that form. No more of the value is
+        gone through than its first characters take.
+
+        A mapping, a list and a tuple are written as JSON has them, anything else as
+        data() gives it: as json.dumps writes data(value), with str() for what JSON has
+        no way to write. Two keys that are the same once hidden are both written.
+        """
+        return self._head(lambda size: self._first(value, size), limit)
+
+    def _head(self, first: Callable[[int], str], limit: int) -> str:
+        """head() of the text that first() gives the beginning of: as many characters of
+        it as asked for, or all of it when there are no more."""
+        limit = max(limit, 0)
+        size = limit + self._reach
+        while True:
+            stretch = first(size + self._reach)
+            if len(stretch) <= size:
+                return self.text(stretch)[:limit]  # this is all of the text
+            # A secret that starts before size ends inside this stretch, so every place
+            # that starts there is found as it would be in the whole text.
+            places = [place for place in self._places(stretch) if place[0] < size]
+            end = max([size, *(place[1] for place in places)])
+            shown = _masked(stretch[:end], places)
+            if len(shown) >= limit:
+                return shown[:limit]
+            size *= 2
+
+    def _first(self, value: Any, size: int) -> str:
+        """The first characters of the value as JSON, the secrets in its texts hidden."""
+        pieces: list[str] = []
+        have = 0
+        for piece in self._pieces(value, 0, size):
+            pieces.append(piece)
+            have += len(piece)
+            if have >= size:
+                break
+        return "".join(pieces)[:size]
+
+    def _pieces(self, value: Any, depth: int, room: int) -> Iterator[str]:
+        """The value as JSON, piece by piece, each text hidden before it is written.
+
+        No more than room characters of it are going to be read, so of a text longer
+        than that only the beginning is hidden and written.
+        """
+        if isinstance(value, str):
+            hidden = self.head(value, room) if len(value) > room else self.text(value)
+            yield json.dumps(hidden, ensure_ascii=False)
+        elif depth < _DEEPEST and isinstance(value, Mapping):
+            yield "{"
+            between = ""
+            for key, item in value.items():
+                yield f"{between}{_as_key(self._data(key, depth + 1))}: "
+                yield from self._pieces(item, depth + 1, room)
+                between = ", "
+            yield "}"
+        elif depth < _DEEPEST and isinstance(value, list | tuple):
+            yield "["
+            between = ""
+            for item in value:
+                yield between
+                yield from self._pieces(item, depth + 1, room)
+                between = ", "
+            yield "]"
+        else:
+            yield json.dumps(self._data(value, depth), ensure_ascii=False, default=str)
 
     def data(self, value: Any) -> Any:
         """A copy of the value with the secrets hidden in every text inside it.

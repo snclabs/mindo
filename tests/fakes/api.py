@@ -32,6 +32,9 @@ class RecordingApi:
     port: int | None = None
     seen: list[Seen] = field(default_factory=list)
     back_to: str = ""
+    # What "/page" answers with, refusing the call: an API that repeats what it was sent.
+    page: bytes = b""
+    page_kind: str = "text/html; charset=utf-8"
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self._handle)
@@ -76,6 +79,14 @@ class RecordingApi:
                 ("Set-Cookie", "sso=of-the-api; Domain=example.com; Path=/"),
             ]
             return httpx.Response(200, headers=cookies, json={"logged": "in"})
+        if path == "/plans":
+            said = {"token_type": "Bearer", "plan": "Basic", "note": "Basically fine. mindo may."}
+            return httpx.Response(200, json=said)
+        if path == "/rows":
+            rows = [{"id": number, "state": "paid", "note": "ok"} for number in range(60_000)]
+            return httpx.Response(200, json=rows)
+        if path == "/page":
+            return httpx.Response(401, content=self.page, headers={"Content-Type": self.page_kind})
         if path == "/boom":
             return httpx.Response(500, text="internal error\n  at handler line 7")
         if path == "/binary":

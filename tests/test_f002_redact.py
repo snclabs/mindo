@@ -17,10 +17,11 @@ import threading
 import time
 import traceback
 import warnings
+from collections import deque
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import quote, quote_plus
 from xml.sax.saxutils import escape, quoteattr
 
@@ -918,3 +919,231 @@ def test_ac_014_6_file_or_folder_of_another_account_is_refused(
     assert theirs.read_bytes() == b"keep"
     assert mode_of(theirs) == 0o666
     assert mode_of(folder) == 0o777
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_head_of_a_long_text_is_that_of_the_whole_text_masked() -> None:
+    rng = random.Random(11)
+    for _ in range(300):
+        secrets = [some_secret(rng) for _ in range(rng.randint(1, 3))]
+        redactor = Redactor(secrets)
+        pieces = []
+        for _ in range(rng.randint(0, 40)):
+            written = ENCODERS[rng.choice(list(ENCODERS))](rng.choice(secrets))
+            pieces.append(rng.choice(["", "a", " some text ", "=" * rng.randint(1, 300)]) + written)
+        text = "".join(pieces) + "tail" * rng.randint(0, 200)
+        whole = redactor.text(text)
+        for limit in (0, 1, rng.randint(2, 50), rng.randint(51, 2000), len(whole), len(whole) + 5):
+            assert redactor.head(text, limit) == whole[:limit], (secrets, limit)
+
+
+def seconds(work: Callable[[], object]) -> float:
+    started = time.perf_counter()
+    work()
+    return time.perf_counter() - started
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_head_reads_only_as_far_as_it_has_to() -> None:
+    redactor = Redactor([FIRST, AWKWARD, DATABASE])
+    long_text = ("an ordinary line of a long text, " * 100 + FIRST + " ") * 5_000
+    whole: list[str] = []
+
+    # Measured against going through all of it, on the same machine at the same moment.
+    all_of_it = seconds(lambda: whole.append(redactor.text(long_text)))
+    as_text = seconds(lambda: redactor.head(long_text, 20_000))
+    as_data = seconds(lambda: redactor.written({"body": long_text}, 20_000))
+
+    assert redactor.head(long_text, 20_000) == whole[0][:20_000]
+    assert FIRST not in redactor.head(long_text, 20_000)
+    assert redactor.written({"body": long_text}, 20_000) == ('{"body": "' + whole[0])[:20_000]
+    assert as_text < all_of_it / 10
+    assert as_data < all_of_it / 10
+
+
+class Counted:
+    """Counts how often it is asked for its text."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def __str__(self) -> str:
+        self.asked += 1
+        return "counted"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_data_is_gone_through_only_as_far_as_its_first_characters_take() -> None:
+    rows = [{"id": number, "state": "paid"} for number in range(3_000)]
+    far = Counted()
+
+    shown = Redactor([FIRST, AWKWARD]).written({"rows": [*rows, far, *rows]}, 20_000)
+
+    assert shown == json.dumps({"rows": rows})[:20_000]
+    assert far.asked == 0
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_head_is_that_of_the_whole_text_wherever_a_secret_falls() -> None:
+    # A secret written at its longest, many times as long as it is: every character
+    # that is escaped at all as a numbered one, with zeros in front.
+    signs = "p@ss w#rd!$%^*()"
+    longest = numbered(signs, "&#x{:09x};")
+    redactor = Redactor([signs])
+    for shorter in range(12):
+        for gap in range(0, 60, 5):
+            text = f"{signs}," * shorter + "x" * gap + longest + " and the rest" * 30
+            whole = redactor.text(text)
+            at = 4 * shorter + gap  # where the long one stands once those before are hidden
+            for limit in (at + 1, at + 2, at + 5, at + 20):
+                assert redactor.head(text, limit) == whole[:limit], (shorter, gap, limit)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_head_is_that_of_the_whole_text_after_many_masks() -> None:
+    # Many long secrets in front, each three characters once hidden: what is shown then
+    # comes from far into the text, further than head() reads at first.
+    address = "ftp://u:pw-12345@h/"
+    twice = quote(quote(address, safe=""), safe="")
+    redactor = Redactor([address])
+    for count in range(28, 36):
+        for gap in range(0, 12, 3):
+            text = f"{twice}," * count + "x" * gap + address + " and the rest" * 30
+            whole = redactor.text(text)
+            at = 4 * count + gap
+            for limit in range(at - 3, at + 12, 2):
+                assert redactor.head(text, limit) == whole[:limit], (count, gap, limit)
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("limit", [-1, -20_000])
+def test_ac_014_1_head_of_no_characters_is_empty(limit: int) -> None:
+    redactor = Redactor([FIRST])
+
+    assert redactor.head(f"see {FIRST} here", limit) == ""
+    assert redactor.written({"see": FIRST}, limit) == ""
+
+
+SHAPES: dict[str, Callable[[str], Any]] = {
+    "a value": lambda text: {"status": 401, "body": f"bad credentials: {text}"},
+    "a key": lambda text: {text: 1},
+    "deep inside": lambda text: {"rows": [[{"page": [f"<p>{text}</p>"]}]]},
+    "a tuple": lambda text: ("x", text),
+}
+PASSWORDS = [
+    AWKWARD,
+    'Zq9"Kx7\\Lm2Pw4-vT8',
+    "Tr&de\\Mark-2026x",
+    'Lm2<Pw4"vT8-Kx7q',
+    "tab\there-Zq9Kx7",
+    "CORP\\svc-mindo:Winter2026",
+]
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("encoder", ENCODERS)
+def test_ac_014_1_secret_that_came_encoded_is_masked_in_data_before_it_is_written(
+    encoder: str, shape: str
+) -> None:
+    # Writing data as JSON encodes every text in it once more. A secret that came encoded
+    # already (a page that repeats a password, escaped) is encoded twice over by then.
+    rng = random.Random(encoder + shape)
+    for secret in [*PASSWORDS, *(some_secret(rng) for _ in range(10))]:
+        came = SHAPES[shape](ENCODERS[encoder](secret))
+
+        written = Redactor([secret, SECOND]).written(came, 10_000)
+
+        masked = json.loads(json.dumps(SHAPES[shape](MASK)))
+        assert json.loads(written) == masked, (secret, written)
+
+
+def some_data(rng: random.Random, secrets: list[str], depth: int = 0) -> Any:
+    kinds = ["text", "text", "number", "other", "list", "tuple", "mapping", "mapping"]
+    kind = rng.choice(kinds if depth < 4 else kinds[:4])
+    written = ENCODERS[rng.choice(list(ENCODERS))](rng.choice(secrets))
+    if kind == "text":
+        return rng.choice(["", "ok", written, f"see {written} here", "=" * rng.randint(1, 300)])
+    if kind == "number":
+        return rng.choice([0, 7, -1.5, True, None, 10**30])
+    if kind == "other":
+        return rng.choice(
+            [written.encode(), {written}, deque([written]), Path("orders") / "x", Unprintable()]
+        )
+    items = [some_data(rng, secrets, depth + 1) for _ in range(rng.randint(0, 5))]
+    if kind == "mapping":
+        return {f"{number} {rng.choice(['', written])}": item for number, item in enumerate(items)}
+    return items if kind == "list" else tuple(items)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_first_characters_of_written_data_are_those_of_all_of_it_masked() -> None:
+    rng = random.Random(12)
+    for _ in range(300):
+        secrets = [some_secret(rng) for _ in range(rng.randint(1, 3))]
+        redactor = Redactor(secrets)
+        value = [some_data(rng, secrets) for _ in range(rng.randint(1, 6))]
+        # Hidden value by value, written by json.dumps, and hidden once more as text.
+        as_json = json.dumps(redactor.data(value), ensure_ascii=False, default=str)
+        whole = redactor.text(as_json)
+        for limit in (0, 1, rng.randint(2, 50), rng.randint(51, 2000), len(whole), len(whole) + 5):
+            assert redactor.written(value, limit) == whole[:limit], (secrets, limit)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_written_data_stays_data_whatever_is_in_it() -> None:
+    redactor = Redactor(["4155550134", FIRST])
+    nested: Any = "the innermost"
+    for _ in range(150):
+        nested = [nested]
+    came = {
+        "phone": 4155550134,
+        "longer": [9941555501341],
+        4155550134: "a key that is a number",
+        "raw": f"x {FIRST} y".encode(),
+        "object": Unprintable(),
+        "nothing": None,
+        "yes": True,
+        "not a number": float("nan"),
+        "nested": nested,
+    }
+
+    written = json.loads(redactor.written(came, 10_000))
+
+    assert written["phone"] == MASK
+    assert written["longer"] == [f"99{MASK}1"]
+    assert written[MASK] == "a key that is a number"
+    assert written["raw"] == "b'x *** y'"
+    assert written["object"] == "(a value that cannot be shown)"
+    assert (written["nothing"], written["yes"]) == (None, True)
+    assert written["not a number"] != written["not a number"]
+    assert "(nested too deeply to show)" in json.dumps(written["nested"])
+    assert "the innermost" not in json.dumps(written["nested"])
+    # JSON has no key that is a tuple: json.dumps refuses one, and so does this.
+    with pytest.raises(TypeError):
+        redactor.written({("a", "b"): 1}, 10_000)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_two_redactors_as_one_hide_the_secrets_of_both() -> None:
+    ours, theirs = Redactor([FIRST, "abcdefgh-1"]), Redactor([SECOND, "efgh-1-xyz"])
+
+    both = ours.also(theirs)
+
+    assert both.text(f"{FIRST} and {SECOND}") == "*** and ***"
+    # One after the other, the first mask would leave "-xyz" of the second secret.
+    assert both.text("see abcdefgh-1-xyz here") == "see *** here"
+    assert theirs.text(ours.text("see abcdefgh-1-xyz here")) == "see ***-xyz here"
+    assert repr(both) == "Redactor(4 secrets)"
+    assert ours.text(SECOND) == SECOND
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_numbered_character_is_found_with_a_few_zeros_in_front() -> None:
+    redactor = Redactor(["a&b-secret"])
+
+    assert redactor.text("see a&#00000038;b-secret end") == "see *** end"
+    assert redactor.text("see a&#x00000026;b-secret end") == "see *** end"
+    # More zeros than anything writes are not looked for: a secret has to end somewhere.
+    many = "see a&#" + "0" * 40 + "38;b-secret end"
+    assert redactor.text(many) == many

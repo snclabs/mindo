@@ -1,10 +1,13 @@
 """Execution layer: tool registry and action classes."""
 
 import asyncio
+import html
 import json
+from collections import deque
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, cast
+from urllib.parse import quote
 
 import pytest
 
@@ -760,3 +763,164 @@ async def test_ac_014_1_what_comes_back_from_a_call_has_secrets_masked() -> None
         long_name = await registry.call("x" * lead + HIDDEN + "y" * 40, {})
         assert not any(HIDDEN[:size] in long_name.content for size in range(4, len(HIDDEN) + 1))
         assert len(long_name.content) < 120
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("kind", ["text", "data", "failure"])
+async def test_ac_014_1_long_result_is_cut_only_after_its_secrets_are_hidden(kind: str) -> None:
+    # A tool of any sort: the result is shortened in the registry, and there alone.
+    for lead in range(19_960, 20_010):
+        written = "x" * lead + HIDDEN + "y" * 500
+        result: Any = {"text": written, "data": {"rows": [written]}, "failure": OSError(written)}[
+            kind
+        ]
+        registry = registry_of(tool("read_file", "read", Recorder(result)))
+
+        outcome = await registry.call("read_file", {})
+
+        assert outcome.status == ("failed" if kind == "failure" else "done")
+        assert not any(HIDDEN[:size] in outcome.content for size in range(4, len(HIDDEN) + 1))
+        assert outcome.content.endswith("(cut: the first 20000 characters of a longer text)")
+        assert len(outcome.content) < 20_100
+
+
+AWKWARD = 'Zq9"Kx7\\Lm2Pw4-vT8'
+# A secret as something else may have written it before the tool got hold of it.
+CAME_AS = {
+    "as it is": AWKWARD,
+    "in a page": html.escape(AWKWARD),
+    "in an address": quote(AWKWARD, safe=""),
+    "in json": json.dumps(AWKWARD)[1:-1],
+    "as Python shows it": repr(AWKWARD)[1:-1],
+}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("came_as", CAME_AS)
+async def test_ac_014_1_secret_in_data_is_hidden_before_the_data_is_written(came_as: str) -> None:
+    # The result is written as JSON for the LLM, which escapes every text in it once more.
+    # Hidden only afterwards, a secret that came escaped would be escaped twice over.
+    came = CAME_AS[came_as]
+    result = {"status": 401, "body": f"<p>denied: {came}</p>", came: [came, {"more": (came,)}]}
+    registry = Registry(Redactor([AWKWARD]))
+    registry.add(tool("call_out", "read", Recorder(result)))
+
+    outcome = await registry.call("call_out", {})
+
+    assert json.loads(outcome.content) == {
+        "status": 401,
+        "body": "<p>denied: ***</p>",
+        "***": ["***", {"more": ["***"]}],
+    }
+
+
+@pytest.mark.ac("AC-014-1")
+async def test_ac_014_1_tool_brings_a_redactor_for_what_only_it_knows() -> None:
+    own = "key-of-one-tool-7Hq2"
+    results = {
+        "data": {"sent": f"with {own} and {HIDDEN}"},
+        "text": f"with {own} and {HIDDEN}",
+        "failure": OSError(f"refused with {own} and {HIDDEN}"),
+    }
+    brought = Redactor([own])
+    registry = registry_of(
+        *(
+            tool(kind, "read", Recorder(result), redactor=brought)
+            for kind, result in results.items()
+        ),
+        tool("ask", "approval", redactor=brought),
+        tool("other", "read", Recorder(f"with {own} and {HIDDEN}")),
+        # Where a secret of the tool runs into one of the registry, nothing of either is left.
+        tool(
+            "both",
+            "read",
+            Recorder(f"with {own}{HIDDEN}"),
+            redactor=Redactor([own + HIDDEN[:4]]),
+        ),
+    )
+
+    data = await registry.call("data", {})
+    text = await registry.call("text", {})
+    failure = await registry.call("failure", {})
+    ask = await registry.call("ask", {"with": own})
+    other = await registry.call("other", {})
+    both = await registry.call("both", {})
+
+    assert json.loads(data.content) == {"sent": "with *** and ***"}
+    assert text.content == "with *** and ***"
+    assert failure.content == "OSError: refused with *** and ***"
+    assert own not in (ask.what or own)
+    # It is that tool's redactor: what another tool gives back is not gone through with it.
+    assert other.content == f"with {own} and ***"
+    assert both.content == "with ***"
+
+
+class Counted:
+    """Counts how often it is asked for its text."""
+
+    def __init__(self) -> None:
+        self.asked = 0
+
+    def __str__(self) -> str:
+        self.asked += 1
+        return "counted"
+
+
+@pytest.mark.ac("AC-012-5")
+async def test_ac_012_5_long_result_is_read_only_as_far_as_the_llm_is_shown_it() -> None:
+    rows = [{"id": number, "state": "paid"} for number in range(3_000)]
+    far = Counted()
+    registry = registry_of(tool("list_orders", "read", Recorder({"rows": [*rows, far, *rows]})))
+
+    outcome = await registry.call("list_orders", {})
+
+    first = json.dumps({"rows": rows})[:20_000]
+    assert outcome.content == first + "\n(cut: the first 20000 characters of a longer text)"
+    assert far.asked == 0
+
+
+@pytest.mark.ac("AC-012-5")
+async def test_ac_012_5_result_of_any_kind_comes_back_as_text() -> None:
+    results: dict[str, Any] = {
+        "nothing": None,
+        "text": "plain text, not in quotes",
+        "number": 4155550134,
+        "bytes": f"raw {HIDDEN}".encode(),
+        "deque": deque([HIDDEN]),
+        "error": ValueError(HIDDEN),
+        "tuple": ("a", 1),
+        "mixed": {"fine": 1, "odd": Unprintable(), "set": {"one"}, 7: "a key that is a number"},
+        "key that json cannot write": {("a", "b"): 1},
+    }
+    registry = Registry(Redactor([HIDDEN, "4155550134"]))
+    for name, result in results.items():
+        # Given back, not raised, also where it is an error.
+        def give(arguments: Mapping[str, Any], context: Any, result: Any = result) -> Any:
+            return result
+
+        registry.add(Tool(ToolSpec(name, name, {"type": "object"}), "read", cast(Any, give)))
+
+    shown = {name: (await registry.call(name, {})).content for name in results}
+
+    assert shown == {
+        "nothing": "",
+        "text": "plain text, not in quotes",
+        "number": "***",
+        "bytes": "\"b'raw ***'\"",
+        "deque": "deque(['***'])",
+        "error": "***",
+        "tuple": '["a", 1]',
+        "mixed": '{"fine": 1, "odd": "(a value that cannot be shown)", "set": "{\'one\'}", '
+        '"7": "a key that is a number"}',
+        "key that json cannot write": "(the tool ran; what it gave back cannot be shown)",
+    }
+
+
+@pytest.mark.ac("AC-012-5")
+async def test_ac_012_5_result_is_cut_only_when_it_is_longer_than_the_limit() -> None:
+    whole = registry_of(tool("read_file", "read", Recorder("x" * 20_000)))
+    longer = registry_of(tool("read_file", "read", Recorder("x" * 20_001)))
+
+    assert (await whole.call("read_file", {})).content == "x" * 20_000
+    cut = (await longer.call("read_file", {})).content
+    assert cut == "x" * 20_000 + "\n(cut: the first 20000 characters of a longer text)"
