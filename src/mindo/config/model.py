@@ -390,6 +390,14 @@ class Config(Strict):
     executors: list[Executor] = Field(default_factory=list)
     phrases: Phrases = Field(default_factory=Phrases)
 
+    def person_at(self, messenger: str, sender: str) -> Person | None:
+        """Who it is that has this user ID in a messenger; None for whoever is not
+        registered. What somebody calls themselves there counts for nothing."""
+        for person in self.people:
+            if person.ids.get(messenger) == sender:
+                return person
+        return None
+
     def secret_values(self) -> frozenset[str]:
         """Every secret this configuration holds, to hide them in whatever leaves the process."""
         return frozenset(secret.reveal() for secret in _secrets_in(self))

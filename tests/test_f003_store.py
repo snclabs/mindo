@@ -33,6 +33,7 @@ def test_ac_013_8_files_are_numbered_from_one_without_a_gap() -> None:
 # A new file gets a new line here.
 RELEASED = {
     1: "efc33f38ada87df7fe694d4419ef1abec89ed334305024dfd477a2899a07ff0b",
+    2: "d76fca241261b569d066b3747be42576e79ba3e26548179a1b05a85ebe2fee80",
 }
 
 

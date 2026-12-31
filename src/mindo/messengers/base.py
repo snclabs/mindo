@@ -1,14 +1,34 @@
 """What every way to reach a messenger has in common."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class NotConnected(Exception):
     """The messenger cannot be reached. The words say why, for an operator to read."""
+
+
+class Busy(Exception):
+    """The messenger takes nothing more for now."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"the messenger asks to wait {seconds:g} seconds")
+        self.seconds = seconds
+
+
+class NotDone(Exception):
+    """The messenger could not do this now, though it can be reached. It may the next time."""
+
+
+class Refused(Exception):
+    """The messenger does not do this, and would not do it the next time either."""
+
+    def __init__(self, code: str, words: str | None = None) -> None:
+        super().__init__(words or code)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -35,6 +55,35 @@ class Incoming:
     mentions_mindo: bool = False
     by_machine: bool = False  # written by mindo itself or by another bot
     files: tuple[Attached, ...] = ()
+    # What others wrote and came along: a message that was passed on, the preview of a link.
+    # It is not what the sender says.
+    quoted: str = ""
+
+
+@dataclass(frozen=True)
+class Outgoing:
+    """A file to send, and the name it gets there."""
+
+    path: Path
+    name: str
+
+
+class Progress:
+    """How far the sending of one message has come. It is kept before and after every step,
+    so that one that was cut off goes on where it stopped."""
+
+    def __init__(self, done: Mapping[str, Any], save: Callable[[dict[str, Any]], Awaitable[None]]):
+        self.done = dict(done)
+        self._save = save
+
+    async def note(self, **what: Any) -> None:
+        """Note these; None takes one away."""
+        for key, one in what.items():
+            if one is None:
+                self.done.pop(key, None)
+            else:
+                self.done[key] = one
+        await self._save(self.done)
 
 
 class Adapter(Protocol):
@@ -45,6 +94,10 @@ class Adapter(Protocol):
     of before are fetched.
     """
 
+    async def check(self, conversations: Sequence[str] = ()) -> list[str]:
+        """What is amiss with the access that was given, in words; empty when all is well."""
+        ...
+
     async def connect(self) -> None: ...
 
     async def close(self) -> None: ...
@@ -54,9 +107,10 @@ class Adapter(Protocol):
         ...
 
     async def fetch_since(
-        self, conversation: str, thread: str | None, after: str | None
+        self, conversation: str, thread: str | None, after: str
     ) -> Sequence[Incoming]:
-        """The messages after one that is known, the oldest first."""
+        """The messages after one that is known, the oldest first: those of a conversation,
+        without the replies in its threads, or those of one thread."""
         ...
 
     async def send(
@@ -64,14 +118,12 @@ class Adapter(Protocol):
         conversation: str,
         thread: str | None,
         body: str,
-        files: Sequence[Path],
+        files: Sequence[Outgoing],
         client_tag: str,
+        progress: Progress,
     ) -> str:
-        """Send a message; gives its ID."""
-        ...
-
-    async def find_sent(self, conversation: str, client_tag: str) -> str | None:
-        """The ID of a message that was sent with this tag; None when there is none."""
+        """Send a message, or what is still missing of it; gives its ID. Raises Busy, NotDone
+        or Refused."""
         ...
 
     async def ack(self, message: Incoming) -> None:

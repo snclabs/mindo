@@ -132,7 +132,8 @@ class Messengers:
 
     def adapter(self, name: str) -> Adapter | None:
         """The connection to a messenger, while there is one."""
-        return self._links[name].adapter
+        link = self._links.get(name)
+        return link.adapter if link is not None else None
 
     async def run(self) -> None:
         """Keep them connected until this is cancelled."""

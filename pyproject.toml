@@ -16,6 +16,7 @@ dependencies = [
     "pydantic>=2.14",
     "pyyaml>=6",
     "referencing>=0.37",
+    "websockets>=15",
 ]
 
 [project.scripts]
