@@ -53,7 +53,7 @@ class Audited:
     at: datetime
 
 
-def _text(text: str) -> str:
+def storable(text: str) -> str:
     """The text as PostgreSQL can keep it: a zero character is shown as a sign for one, and
     half a character pair as a question mark."""
     return text.replace("\0", "␀").encode("utf-8", "replace").decode()
@@ -66,14 +66,14 @@ def _plain(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, str):
-        return _text(value)
+        return storable(value)
     if isinstance(value, bytes | bytearray):
-        return _text(value.decode("utf-8", "replace"))
+        return storable(value.decode("utf-8", "replace"))
     if isinstance(value, Mapping):
-        return {_text(str(key)): _plain(item) for key, item in value.items()}
+        return {storable(str(key)): _plain(item) for key, item in value.items()}
     if isinstance(value, list | tuple | set | frozenset):
         return [_plain(item) for item in value]
-    return _text(str(value))
+    return storable(str(value))
 
 
 class Store:
@@ -175,7 +175,7 @@ class Store:
 
     def _word(self, text: str) -> str:
         """A name or a kind: short, and without secrets."""
-        return _text(self._redactor.head(text, _LONGEST_WORD))
+        return storable(self._redactor.head(text, _LONGEST_WORD))
 
     def _kept(self, value: Any) -> Jsonb:
         """The value as it goes into the record: its secrets hidden, and then shortened if
@@ -185,7 +185,7 @@ class Store:
         except TypeError:  # JSON has no such keys; they are made text below
             shown = ""
         if len(shown) > _LONGEST_PAYLOAD:
-            kept: Any = {"cut": _text(shown[:_LONGEST_PAYLOAD])}
+            kept: Any = {"cut": storable(shown[:_LONGEST_PAYLOAD])}
         else:
             kept = _plain(self._redactor.data(value))
         return Jsonb(kept, dumps=partial(json.dumps, allow_nan=False, ensure_ascii=False))

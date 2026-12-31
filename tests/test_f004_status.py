@@ -233,13 +233,14 @@ def test_ac_013_2_open_incident_is_not_pushed_out_by_what_happens_often(
         "UPDATE incidents SET opened_at = now() - interval '9 days';"
         "INSERT INTO incidents (watch_name, status) VALUES ('given up', 'handed_over');"
         "INSERT INTO audit_log (kind, actor, subject)"
-        " SELECT 'unreachable', 'mindo', 'again' FROM generate_series(1, 30);"
+        " SELECT 'unreachable', 'mindo', 'again ' || n % 30 FROM generate_series(1, 90) n;"
     )
     _, shown, _ = status(used(postgres, more), tmp_path)
 
     problems = part(shown, "Recent problems: 34")  # 2 incidents, 1 failed task, 31 entries
     assert "incident handed over: given up" in problems[0]
     assert problems[1] == "  9d ago: open incident: shop-health"
+    assert "".join(problems).count(" (3 times)") >= 17
     assert len(problems) == 21
     assert problems[-1] == "  and 14 more"
 

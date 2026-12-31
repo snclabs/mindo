@@ -164,9 +164,11 @@ async def overview(store: Store, config: Config) -> Overview:
             _MOST,
         )
         noted = await rows(
-            "SELECT at, concat_ws(': ', replace(kind, '_', ' '), subject,"
-            " left(detail ->> 'reason', 1000)), count(*) OVER () FROM audit_log"
-            " WHERE kind = ANY(%s) AND at > %s ORDER BY at DESC LIMIT %s",
+            "SELECT max(at), concat_ws(': ', replace(kind, '_', ' '), subject, why)"
+            " || CASE WHEN count(*) > 1 THEN ' (' || count(*) || ' times)' ELSE '' END,"
+            " count(*) OVER () FROM (SELECT *, left(detail ->> 'reason', 1000) AS why"
+            " FROM audit_log WHERE kind = ANY(%s) AND at > %s) AS one"
+            " GROUP BY kind, subject, why ORDER BY max(at) DESC LIMIT %s",
             list(PROBLEM_KINDS),
             since,
             _MOST,
@@ -182,9 +184,10 @@ async def overview(store: Store, config: Config) -> Overview:
         name = entry.name
         if kind == "messenger" and name in reached:
             mode, status, reason = reached[name]
-            if silent and status == CONNECTED:
-                status, reason = _UNKNOWN, "the gateway is not running"
-            items.append(Item(kind, name, status, reason, mode))
+            if silent:
+                before = f"{status}: {reason}" if reason else status
+                status, reason = _UNKNOWN, f"the gateway is not running; it was {before}"
+            items.append(Item(kind, name, status, reason, mode or entry.mode))
         elif kind != "messenger" and (kind, name) in known:
             status, reason, checked = known[kind, name]
             if now - checked > STALE_AFTER:
