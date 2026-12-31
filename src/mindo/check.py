@@ -2,9 +2,10 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from mindo.config import Config
 from mindo.config.model import Api, Llm, McpServer, Messenger
@@ -56,7 +57,11 @@ async def check(
             found = [Finding("failed", kind, name, f"no answer within {_SECONDS:g} seconds")]
         except Exception as error:
             found = [Finding("failed", kind, name, f"{type(error).__name__}: {error}")]
-        return found or [Finding("ok", kind, name)]
+        # Hidden before it is made to fit a line: past a cut a secret may not be known.
+        found = [replace(one, words=redactor.text(one.words)) for one in found]
+        if all(one.result == "note" for one in found):
+            found.append(Finding("ok", kind, name))
+        return found
 
     tests = [tried("database", "database_url", _database(config, redactor))]
     tests += [tried("llm", one.name, _llm(one, redactor)) for one in config.llm]
@@ -111,7 +116,11 @@ async def _mcp(server: McpServer, redactor: Redactor, unclassified: list[_Tool])
             for name in sorted(servers.added)
             if name.removeprefix(prefix) not in server.tools
         ]
-    return [Finding("failed", "mcp", server.name, problem) for problem in state.problems]
+    # What the server offers badly the operator cannot set right; what they wrote they can.
+    return [
+        Finding("failed" if one.startswith("tools: ") else "note", "mcp", server.name, one)
+        for one in state.problems
+    ]
 
 
 async def _api(api: Api, folder: Path, unclassified: list[_Tool]) -> list[Finding]:
@@ -127,7 +136,9 @@ async def _api(api: Api, folder: Path, unclassified: list[_Tool]) -> list[Findin
                 reads = key.split(" ")[0] in ("GET", "HEAD")
                 unclassified.append(_Tool(tool.spec.name, reads))
     trouble = await api_trouble(api)
-    return [Finding("failed", "api", api.name, trouble)] if trouble else []
+    if trouble is None:
+        return []
+    return [Finding("failed" if trouble[0] else "note", "api", api.name, trouble[1])]
 
 
 async def _messenger(messenger: Messenger, adapter: MakeAdapter) -> list[Finding]:
@@ -145,9 +156,10 @@ async def _messenger(messenger: Messenger, adapter: MakeAdapter) -> list[Finding
             await reached.close()
     except NotConnected as error:
         amiss = [str(error)]
-    if amiss:
-        return [*findings, *(Finding("failed", "messenger", name, one) for one in amiss)]
-    return [*findings, Finding("ok", "messenger", name)]
+    if others := modes_of(messenger)[1:]:
+        words = f"was tested by {modes_of(messenger)[0]} only, and not by {' or '.join(others)}"
+        findings.append(Finding("note", "messenger", name, words))
+    return [*findings, *(Finding("failed", "messenger", name, one) for one in amiss)]
 
 
 def _notes(config: Config) -> Iterable[Finding]:
@@ -164,6 +176,17 @@ def _notes(config: Config) -> Iterable[Finding]:
             " repository runs on a push; changes to its workflow files wait for approval"
         )
         yield Finding("note", "resource", resource.name, words)
+    for watch in config.watches:
+        words = "was not tested: what it watches is asked once mindo runs"
+        yield Finding("note", "watch", watch.name, words)
+    if config.emergency_webhook is not None:
+        name = "emergency_webhook"
+        address = urlsplit(config.emergency_webhook.reveal().strip())
+        if address.scheme in ("http", "https") and address.netloc:
+            words = "was not tested, as that would raise an alarm"
+            yield Finding("note", "alarm", name, words)
+        else:
+            yield Finding("failed", "alarm", name, "is not a web address (http or https)")
     for executor in config.executors:
         words = "was not tested: it connects to mindo, once that runs"
         yield Finding("note", "executor", executor.name, words)
@@ -193,5 +216,6 @@ def findings_shown(findings: Sequence[Finding]) -> str:
         for one in sorted(findings, key=lambda one: order[one.result])
     ]
     failed = {(one.kind, one.name) for one in findings if one.result == "failed"}
-    lines.append(f"{len(failed)} entries failed" if failed else "everything that was tested works")
+    count = "1 entry" if len(failed) == 1 else f"{len(failed)} entries"
+    lines.append(f"{count} failed" if failed else "everything that was tested works")
     return "\n".join(lines) + "\n"

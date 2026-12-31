@@ -90,14 +90,18 @@ class ServerState:
     problems: tuple[str, ...] = ()
 
 
-def _say(name: str, line: bytes, redactor: Redactor) -> None:
+def _say(name: str, line: bytes, redactor: Redactor, heard: Callable[[str], None]) -> None:
     text = line.decode("utf-8", "replace").strip()
     if text:
         # Shortened only after its own secrets are hidden: a cut through one leaves half.
-        _LOG.info("MCP server %s: %s", name, redactor.head(text, _LONGEST_LINE))
+        shown = redactor.head(text, _LONGEST_LINE)
+        heard(shown)
+        _LOG.info("MCP server %s: %s", name, shown)
 
 
-async def _log_lines(read_end: int, name: str, redactor: Redactor) -> None:
+async def _log_lines(
+    read_end: int, name: str, redactor: Redactor, heard: Callable[[str], None]
+) -> None:
     """Log what a local server writes to its standard error, line by line.
 
     Left to itself that would go to the standard error of mindo as it is. Through the
@@ -113,23 +117,25 @@ async def _log_lines(read_end: int, name: str, redactor: Redactor) -> None:
             *lines, rest = (rest + chunk).split(b"\n")
             for line in lines:
                 if not skipping:
-                    _say(name, line, redactor)
+                    _say(name, line, redactor, heard)
                 skipping = False
             if len(rest) > _MOST_OF_A_LINE and not skipping:
                 # A line without end: its beginning is logged and the rest of it is not,
                 # so that it is not cut a second time somewhere inside.
-                _say(name, rest, redactor)
+                _say(name, rest, redactor, heard)
                 skipping = True
             if skipping:
                 rest = b""
         if not skipping:
-            _say(name, rest, redactor)
+            _say(name, rest, redactor, heard)
     finally:
         transport.close()
 
 
 @asynccontextmanager
-async def _local(server: McpServer, redactor: Redactor) -> AsyncIterator[Any]:
+async def _local(
+    server: McpServer, redactor: Redactor, heard: Callable[[str], None]
+) -> AsyncIterator[Any]:
     """A server that is a command on this machine, run as a process of its own.
 
     It gets the environment that is written for it and a handful of plain variables
@@ -144,7 +150,7 @@ async def _local(server: McpServer, redactor: Redactor) -> AsyncIterator[Any]:
     run = StdioServerParameters(command=command[0], args=command[1:], env=environment)
     read_end, write_end = os.pipe()
     errors = os.fdopen(write_end, "w")
-    logged = asyncio.create_task(_log_lines(read_end, server.name, redactor))
+    logged = asyncio.create_task(_log_lines(read_end, server.name, redactor, heard))
     try:
         async with stdio_client(run, errlog=errors) as streams:
             errors.close()  # the process has an end of its own now
@@ -361,6 +367,7 @@ class _Link:
         self._up_at: float | None = None  # since when it is connected
         self._asked_at = -math.inf  # when it was last asked for its tools
         self._heard_at = -math.inf  # when it last said anything
+        self._last_words = ""  # the last line a local server wrote to its standard error
         self._refusal = (0, -math.inf)  # the last status over HTTP that refused, and when
         # The tools of this server that are in the registry, and what is amiss with each.
         self._amiss: dict[str, str | None] = {}
@@ -407,7 +414,7 @@ class _Link:
         latter in that moment leaves the process running and the task waiting for good.
         """
         self._up_at = None
-        why = ""
+        self._last_words = why = ""
         self._asked_at, seconds = anyio.current_time(), self._owner.connect_seconds
         limit = anyio.CancelScope(deadline=self._asked_at + seconds)
         try:
@@ -428,7 +435,11 @@ class _Link:
                 why = self._in_a_line(self._why(error, self._asked_at))
         finally:
             self._client = None
-        return why or f"no answer within {seconds:g} seconds"
+        why = why or f"no answer within {seconds:g} seconds"
+        if self._up_at is None and self._last_words:
+            # It never came to an answer; what it wrote before it ended tells most.
+            why = self._in_a_line(f"{why}. It wrote: {self._last_words}")
+        return why
 
     async def _stay(self, client: Any, offered: list[Any], more: bool) -> str:
         """Hand calls to the connection for as long as it lasts. Says why it is given up."""
@@ -465,6 +476,9 @@ class _Link:
 
     def heard(self) -> None:
         self._heard_at = anyio.current_time()
+
+    def complains(self, line: str) -> None:
+        self._last_words = line
 
     def refused(self, status: int) -> None:
         self._refusal = (status, anyio.current_time())
@@ -654,7 +668,7 @@ class McpServers:
         if server.command is None:
             through = _remote(server, link.refused)
         else:
-            through = _local(server, link.redactor)
+            through = _local(server, link.redactor, link.complains)
         return Client(
             _hearing(through, link.heard),
             read_timeout_seconds=None,  # whoever asks has a limit of its own

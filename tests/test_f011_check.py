@@ -178,6 +178,15 @@ FAILS: dict[str, tuple[dict[str, str], str]] = {
         {'"DELETE /orders/{id}": forbidden': '"DELETE /order": forbidden'},
         'FAILED  api orders: apis[orders].operations: "DELETE /order" is not an endpoint',
     ),
+    "api key": ({}, "FAILED  api orders: HTTP 401: the key is refused"),
+    "mcp that says why": (
+        {f'"{SERVER}"': '"-c", "raise SystemExit(\'missing setting WIKI_URL\')"'},
+        "FAILED  mcp wiki: ConnectionClosedError: Connection closed. It wrote: missing setting",
+    ),
+    "alarm": (
+        {"\ndatabase_url:": "\nemergency_webhook: ${LLM}\ndatabase_url:"},
+        "FAILED  alarm emergency_webhook: is not a web address",
+    ),
     "database": ({}, "FAILED  database database_url: the database cannot be used"),
 }
 
@@ -191,6 +200,8 @@ def test_ac_001_1_entry_that_fails_is_told_with_its_reason_and_the_command_ends_
     changes, reason = FAILS[what]
     fake = ScriptedLlm(key="another" if what == "llm" else env["LLM"])
     fake.say("ok")
+    if what == "api key":
+        env["ORDERS"] = "orders-of-somebody-else"
     if what == "database":
         env["DB"] = f"postgresql://mindo:{PASSWORD}@127.0.0.1:9/mindo"
     with fake.served() as url, orders() as api:
@@ -202,8 +213,8 @@ def test_ac_001_1_entry_that_fails_is_told_with_its_reason_and_the_command_ends_
     assert len(failed) == 1
     assert failed[0].startswith(reason)
     # The others are tested all the same, and what failed stands at the end.
-    assert sum(line.startswith("ok") for line in lines) == 3
-    assert lines[-2:] == [failed[0], "1 entries failed"]
+    assert sum(line.startswith("ok") for line in lines) == (4 if what == "alarm" else 3)
+    assert lines[-2:] == [failed[0], "1 entry failed"]
 
 
 @pytest.mark.ac("AC-001-1")
@@ -234,7 +245,12 @@ people: [{name: r1, roles: [requester, approver], ids: {work: U1}}]
 
 async def of_messenger(folder: Path, there: FakeSlack, text: str = SLACK) -> list[Finding]:
     (folder / "mindo.yaml").write_text(text, encoding="utf-8")
-    env = {"DB": "postgresql://x:yyyyyyyy@127.0.0.1:9/z", "LLM": "l", "BOT": BOT, "APP": APP}
+    env = {
+        "DB": "postgresql://x:yyyyyyyy@127.0.0.1:9/z",
+        "LLM": "llm-Zq9Kx7Lm",
+        "BOT": BOT,
+        "APP": APP,
+    }
     config = load_config(folder / "mindo.yaml", env=env)
     redactor = Redactor(config.secret_values())
     found = await check(
@@ -254,7 +270,7 @@ async def test_ac_006_2_permissions_that_are_missing_are_told_by_the_command(
     shown = findings_shown(found)
     assert "FAILED  messenger work: bot_token: missing permissions: reactions:write" in shown
     assert "FAILED  messenger work: conversation C404: channel_not_found" in shown
-    assert shown.endswith("1 entries failed\n")
+    assert shown.endswith("1 entry failed\n")
     assert there.reactions == []
     assert there.texts() == []
 
@@ -278,4 +294,68 @@ def test_findings_stay_on_their_lines_whatever_they_say() -> None:
 
     assert first.startswith("FAILED  api orders: a FAILED?[31m? xxx")
     assert len(first) < 600
-    assert last == "1 entries failed"
+    assert last == "1 entry failed"
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-001-1")
+@pytest.mark.parametrize(("status", "note"), [(404, False), (403, True)])
+def test_ac_001_1_api_with_nothing_at_its_base_address_is_no_failure(
+    env: dict[str, str], tmp_path: Path, status: int, note: bool
+) -> None:
+    fake = ScriptedLlm(key=env["LLM"])
+    fake.say("ok")
+    with fake.served() as url, orders() as api:
+        api.status = status
+        code, lines, _ = run(written(tmp_path, url, api.server_port), env)
+
+    assert code == 0
+    assert "ok      api orders" in lines
+    assert any(line.startswith("note    api orders: HTTP 403") for line in lines) is note
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-001-1")
+def test_ac_001_1_what_was_not_tested_is_told(env: dict[str, str], tmp_path: Path) -> None:
+    more = """
+emergency_webhook: ${HOOK}
+people: [{name: r1, roles: [requester], display_names: {chat: r1}}]
+resources: [{name: shop, repo: example-org/shop, token: "${ORDERS}", check: make test}]
+executor_hub: {listen: "0.0.0.0:8443", tls_cert: ./a.crt, tls_key: ./a.key}
+executors: [{name: office-pc, token: "${ORDERS}"}]
+messengers:
+  - {name: chat, kind: other, mode: desktop, conversations: [{screen_name: room, report: true}],
+     desktop: {executor: office-pc, profile: ./chat.yaml}}
+"""
+    fake = ScriptedLlm(key=env["LLM"])
+    fake.say("ok")
+    with fake.served() as url, orders() as api:
+        path = written(tmp_path, url, api.server_port)
+        path.write_text(path.read_text("utf-8") + more, encoding="utf-8")
+        env["HOOK"] = "https://hooks.example.com/services/Zq9Kx7Lm2Pw4"
+        code, lines, said = run(path, env)
+
+    assert (code, said) == (1, "")
+    shown = "\n".join(lines)
+    assert "FAILED  messenger chat: other cannot be reached by desktop" in shown
+    for note in (
+        "messenger chat: is read and written on the screen",
+        "resource shop: was not tested",
+        "executor office-pc: was not tested",
+        "alarm emergency_webhook: was not tested",
+    ):
+        assert f"note    {note}" in shown
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-001-1")
+def test_ac_001_1_what_a_server_offers_badly_is_a_note(env: dict[str, str], tmp_path: Path) -> None:
+    fake = ScriptedLlm(key=env["LLM"])
+    fake.say("ok")
+    with fake.served() as url, orders() as api:
+        odd = {f'"{SERVER}"': f'"{SERVER}", "--odd"'}
+        code, lines, _ = run(written(tmp_path, url, api.server_port, **odd), env)
+
+    assert code == 0
+    assert "ok      mcp wiki" in lines
+    assert any(line.startswith("note    mcp wiki: ") and "more than once" in line for line in lines)

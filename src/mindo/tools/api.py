@@ -560,10 +560,12 @@ class _Caller:
         return result
 
 
-async def api_trouble(api: Api, transport: httpx.AsyncBaseTransport | None = None) -> str | None:
-    """Why the API cannot be used, as far as that can be told without calling any of its
-    endpoints: whether its address answers, and does not turn the key away. None when all
-    is well."""
+async def api_trouble(
+    api: Api, transport: httpx.AsyncBaseTransport | None = None
+) -> tuple[bool, str] | None:
+    """What is amiss with the API, as far as that can be told without calling any of its
+    endpoints: whether its address answers, and does not turn the key away. Gives whether it
+    cannot be used, and why; None when all is well."""
     try:
         caller = _Caller(api, transport)
         async with asyncio.timeout(_SECONDS):
@@ -573,10 +575,14 @@ async def api_trouble(api: Api, transport: httpx.AsyncBaseTransport | None = Non
     except _TooLong:
         return None  # it does answer
     except Exception as error:
-        return _said(error)
-    if status in (401, 403):
-        return f"HTTP {status}: the key is refused"
-    return f"HTTP {status}" if status >= 500 else None
+        return True, _said(error) if str(error) else f"no answer ({type(error).__name__})"
+    if status == 401:
+        keyed = api.auth.type != "none"
+        return True, "HTTP 401: " + ("the key is refused" if keyed else "it asks for a key")
+    if status == 403:
+        # That may be meant for this address alone, at which there is nothing.
+        return False, "HTTP 403 at its base address: see whether the key has the rights it needs"
+    return (True, f"HTTP {status}") if status >= 500 else None
 
 
 def api_tools(
