@@ -22,6 +22,7 @@ import mcp_types as types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
+READING = ("search", "echo")  # these say that they change nothing
 PICTURE = base64.b64encode(b"\x89PNG not really a picture").decode("ascii")
 
 
@@ -29,7 +30,8 @@ def _tool(name: str, description: str, properties: dict[str, Any] | None = None)
     rules: dict[str, Any] = {"type": "object", "properties": properties or {}}
     if properties:
         rules["required"] = list(properties)
-    return types.Tool(name=name, description=description, input_schema=rules)
+    hints = types.ToolAnnotations(read_only_hint=True) if name in READING else None
+    return types.Tool(name=name, description=description, input_schema=rules, annotations=hints)
 
 
 TOOLS = [

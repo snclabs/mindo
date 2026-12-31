@@ -560,6 +560,25 @@ class _Caller:
         return result
 
 
+async def api_trouble(api: Api, transport: httpx.AsyncBaseTransport | None = None) -> str | None:
+    """Why the API cannot be used, as far as that can be told without calling any of its
+    endpoints: whether its address answers, and does not turn the key away. None when all
+    is well."""
+    try:
+        caller = _Caller(api, transport)
+        async with asyncio.timeout(_SECONDS):
+            status, _, _ = await caller._exchange(
+                httpx.Request("GET", api.base_url, headers={**_ALWAYS, **caller._key})
+            )
+    except _TooLong:
+        return None  # it does answer
+    except Exception as error:
+        return _said(error)
+    if status in (401, 403):
+        return f"HTTP {status}: the key is refused"
+    return f"HTTP {status}" if status >= 500 else None
+
+
 def api_tools(
     api: Api,
     *,

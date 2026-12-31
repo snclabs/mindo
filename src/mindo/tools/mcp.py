@@ -567,6 +567,8 @@ class _Link:
         except ValueError:
             return another
         self._owner.added.add(full)
+        if tool.annotations is not None and tool.annotations.read_only_hint:
+            self._owner.read_only.add(full)
         self._amiss[full] = None
         if rules is None:
             self._amiss[full] = (
@@ -641,6 +643,7 @@ class McpServers:
         # an attempt itself may take and what it may take to close the last connection.
         self.longest_wait = max(_FIRST_WAIT, _LONGEST_GAP - connect_seconds - _LONGEST_CLOSING)
         self.connect: Connect = connect or self._connect
+        self.read_only: set[str] = set()  # those that their server says change nothing
         self.added: set[str] = set()  # every tool of an MCP server that is in the registry
         self._on_change = on_change
         self._links = [_Link(server, self) for server in servers]
