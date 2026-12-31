@@ -48,6 +48,12 @@ def modes_of(messenger: Messenger) -> tuple[str, ...]:
     return tuple(mode for mode in MODES if usable[mode])
 
 
+def _is_being_stopped() -> bool:
+    """Whether a CancelledError is meant for this task, and not for something inside it."""
+    task = asyncio.current_task()
+    return task is None or task.cancelling() > 0
+
+
 @dataclass
 class _Link:
     messenger: Messenger
@@ -59,6 +65,8 @@ class _Link:
     # Since when it is connected and what was missed has been fetched.
     up_at: float | None = None
     told: bool = False  # whether that it is away was worth a word
+    announced: bool = False  # whether people have read that it is away, and not that it is back
+    minutes: int = 0  # how long it was away
     adapter: Adapter | None = field(default=None, repr=False)
 
 
@@ -92,6 +100,7 @@ class Messengers:
         steady_seconds: float = 60.0,
         grace_seconds: float = 30.0,
         again_seconds: float = 60.0,
+        alarm_seconds: float = 10.0,
     ) -> None:
         self._links = {one.name: _Link(one, modes_of(one)[0]) for one in messengers}
         self._store = store
@@ -108,6 +117,8 @@ class Messengers:
         # has held for less is not back yet.
         self._grace = grace_seconds
         self._again = again_seconds
+        self._alarm_seconds = alarm_seconds
+        self._alarm_from = 0.0  # not tried again before this moment
         self._longest_wait = max(_FIRST_WAIT, _LONGEST_GAP - connect_seconds - _CLOSE_SECONDS)
         self._changed = asyncio.Event()
         self._to_tell = asyncio.Event()
@@ -165,9 +176,8 @@ class Messengers:
                 await self._receive(name, adapter, message)
             reason = "the connection was closed"
         except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
-                raise  # mindo stops
+            if _is_being_stopped():
+                raise
             reason = "it was broken off inside"
         except TimeoutError:
             reason = "it did not answer in time"
@@ -189,6 +199,10 @@ class Messengers:
         try:
             async with asyncio.timeout(_CLOSE_SECONDS):
                 await adapter.close()
+        except asyncio.CancelledError:
+            # An adapter that ends a task of its own and waits for it lets this through.
+            if _is_being_stopped():
+                raise
         except Exception as error:
             _LOG.info("closing %s: %s", name, type(error).__name__)
 
@@ -279,12 +293,12 @@ class Messengers:
                 if now - link.up_at < self._grace:
                     left.append(self._grace - (now - link.up_at))
                     continue
-                unsent = self._reports.pop(name, None)
-                if link.told and (unsent is None or self._alarmed):
-                    minutes = round((link.up_at - link.down_since) / 60)
-                    text = messages.back_again(name, link.mode, minutes)
-                    self._reports[name] = _Report(text, away=False)
+                link.minutes = round((link.up_at - link.down_since) / 60)
+                self._reports.pop(name, None)
+                if link.announced or (link.told and self._alarmed):
+                    self._tell_back(link)
                 link.told, link.down_since, link.failures = False, None, 0
+                self._to_write.set()
             elif now - link.down_since < self._grace:
                 left.append(self._grace - (now - link.down_since))
             else:
@@ -295,12 +309,18 @@ class Messengers:
                     self._reports[name] = _Report(text, away=True)
                     self._notes.append((name, {"reason": link.reason, "mode": link.mode}))
         if any(link.down_since is None for link in self._links.values()):
-            self._alarmed, self._alarm = False, None
+            self._alarmed, self._alarm, self._alarm_from = False, None, 0.0
         elif self._links and len(overdue) == len(self._links) and not self._alarmed:
             self._alarmed = True
             self._alarm = {link.messenger.name: link.reason for link in overdue}
             _LOG.error("no messenger is connected: %s", self._alarm)
         return max(0.01, min(left)) if left else None
+
+    def _tell_back(self, link: _Link) -> None:
+        name = link.messenger.name
+        text = messages.back_again(name, link.mode, link.minutes)
+        self._reports[name] = _Report(text, away=False)
+        self._to_tell.set()
 
     async def _report(self) -> float | None:
         """Put what there is to tell where the connected messengers have a conversation for
@@ -335,6 +355,10 @@ class Messengers:
             for name, report in ready.items():
                 if self._reports.get(name) is report:
                     del self._reports[name]
+                link = self._links[name]
+                link.announced = report.away
+                if report.away and link.down_since is None:
+                    self._tell_back(link)  # it came back while this was being written
         return None
 
     async def _raise_alarm(self) -> float | None:
@@ -342,9 +366,15 @@ class Messengers:
         seconds until it is to be tried again."""
         if self._alarm is None or self._emergency is None:
             return None
+        if (early := self._alarm_from - time.monotonic()) > 0:
+            return early
+        self._alarm_from = time.monotonic() + self._again
         text = self._redactor.text(messages.all_cut_off(self._alarm))
         try:
-            async with httpx.AsyncClient(transport=self._transport, timeout=10) as http:
+            async with (
+                asyncio.timeout(self._alarm_seconds),
+                httpx.AsyncClient(transport=self._transport) as http,
+            ):
                 answer = await http.post(self._emergency, json={"text": text})
         except Exception as error:
             _LOG.error("the emergency address cannot be reached: %s", type(error).__name__)

@@ -582,3 +582,82 @@ async def test_ac_005_1_without_a_way_written_the_first_one_that_is_set_up_is_us
     async with running(world, server):
         await until(lambda: world.caught_up)
     assert {one.mode for one in world.played["work"].made} == {"api"}
+
+
+@pytest.mark.ac("AC-005-2")
+async def test_ac_005_2_adapter_that_breaks_off_when_closed_is_connected_again(
+    store: Store,
+) -> None:
+    world = World(store, work=Played())
+    world.played["work"].breaks_off = True
+
+    async with running(world, registered("work")):
+        await until(lambda: len(world.caught_up) == 1)
+        world.played["work"].cut("closed", for_good=False)
+        await until(lambda: len(world.caught_up) == 2)
+
+
+@pytest.mark.ac("AC-005-3")
+async def test_ac_005_3_that_it_is_back_is_told_however_late(store: Store) -> None:
+    # It was told that chat is away. Then nothing can be told, and chat comes and goes.
+    world = World(store, work=Played(), chat=Played())
+
+    async def count(number: int) -> None:
+        async def there() -> bool:
+            return len(await world.reports()) >= number
+
+        await until(there)
+
+    async def rename(old: str, new: str) -> None:
+        async with store.transaction() as connection:
+            await connection.execute(f"ALTER TABLE {old} RENAME TO {new}".encode())
+
+    async def settled(name: str, up: bool) -> None:
+        async def so() -> bool:
+            status = (await world.written())[name]
+            return bool(status[1] == ("connected" if up else "down"))
+
+        await until(so)
+        await asyncio.sleep(0.4)
+
+    async with running(world, registered("work"), registered("chat")):
+        await until(lambda: len(world.caught_up) == 2)
+        world.played["chat"].cut("first")
+        await count(1)
+        await rename("outbox", "gone")
+        for reason in ("second", "third"):
+            world.played["chat"].refuses = None
+            await settled("chat", True)
+            world.played["chat"].cut(reason)
+            await settled("chat", False)
+        world.played["chat"].refuses = None
+        await settled("chat", True)
+        await rename("gone", "outbox")
+        await count(3)
+
+        assert [body[:8] for _, body in (await world.reports())[1:]] == ["[다시 연결됨]"] * 2
+        async with store.transaction() as connection:
+            found = await connection.execute("SELECT consecutive_failures FROM connections")
+            assert await found.fetchall() == [(0,), (0,)]
+
+
+@pytest.mark.ac("AC-005-4")
+async def test_ac_005_4_slow_emergency_address_holds_nothing_up_and_is_not_pressed(
+    store: Store,
+) -> None:
+    world = World(store, work=Played("closed"), chat=Played("closed"))
+    tried = 0
+
+    async def trickles(request: httpx.Request) -> httpx.Response:
+        nonlocal tried
+        tried += 1
+        await asyncio.sleep(30)
+        return httpx.Response(200)
+
+    more = {"emergency": HOOK, "transport": httpx.MockTransport(trickles), "alarm_seconds": 0.2}
+    async with running(world, registered("work"), registered("chat"), again_seconds=60, **more):
+        await until(lambda: tried == 1)
+        await until(lambda: len(world.played["chat"].made) > 20)  # much happens meanwhile
+        assert tried == 1
+        world.played["work"].refuses = None
+        await until(world.reports)

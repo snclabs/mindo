@@ -28,6 +28,7 @@ class Played:
     def __init__(self, refuses: str | None = None) -> None:
         self.refuses: Exception | None = NotConnected(refuses) if refuses else None
         self.hangs = False
+        self.breaks_off = False  # when it is closed
         self.made: list[FakeAdapter] = []
 
     @property
@@ -55,6 +56,8 @@ class FakeAdapter:
             raise self.played.refuses
 
     async def close(self) -> None:
+        if self.played.breaks_off:
+            raise asyncio.CancelledError
         self.closed = True
 
     async def events(self) -> AsyncIterator[Incoming]:
