@@ -612,7 +612,13 @@ NO_PART_OF_A_PATH = [
     # Escapes that only some servers undo.
     chr(0xFF05) + "2F",
     "5%u002frefund",
+    "5%U002Frefund",
     "%25u002e%25u002e",
+    # A character written in more bytes than it needs, which a careless decoder accepts.
+    "5%C0%AFrefund",
+    "5%E0%80%AFrefund",
+    "5%C1%9Crefund",
+    "%C0%AE%C0%AE;x",
     f"%2F%2F{ELSEWHERE}",
     "5" + chr(0xFF0F) + "refund",
     f"//{ELSEWHERE}/steal",
@@ -1181,6 +1187,7 @@ paths:
                 - type: object
                   properties:
                     count: {type: integer, minimum: 1, exclusiveMinimum: true, nullable: true}
+                  additionalProperties: {type: string, nullable: true}
 """
 
 
@@ -1196,11 +1203,81 @@ def test_ac_004_1_rules_inside_a_list_of_rules_are_made_usable_too(tmp_path: Pat
         reply = Reply(Message("assistant", "", (call,)), "tool_calls")
         return check_calls(reply, [tool.spec])[0].problem
 
-    count = tool.spec.parameters["properties"]["body"]["allOf"][0]["properties"]["count"]
-    assert count == {"type": ["integer", "null"], "exclusiveMinimum": 1}
+    rules = tool.spec.parameters["properties"]["body"]["allOf"][0]
+    assert rules["properties"]["count"] == {"type": ["integer", "null"], "exclusiveMinimum": 1}
+    assert rules["additionalProperties"] == {"type": ["string", "null"]}
     assert problem_of("2") is None
     assert problem_of("null") is None
     assert problem_of("1") is not None
+    assert problem_of('2, "note": null') is None
+    assert problem_of('2, "note": 7') is not None
+
+
+TURNED_AROUND = """\
+openapi: 3.0.3
+paths:
+  /one-of:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: 'other.yaml#/components/schemas/Card'
+                - $ref: 'other.yaml#/components/schemas/Transfer'
+  /not:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              not: {$ref: '#/components/schemas/Missing'}
+  /if:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              if: {$ref: '#/components/schemas/Missing'}
+              then: {required: [never]}
+  /any-of:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                count: {type: integer}
+                far: {$ref: 'other.yaml#/components/schemas/Card'}
+"""
+
+
+@pytest.mark.ac("AC-004-1")
+def test_ac_004_1_pointer_that_cannot_be_followed_never_turns_rules_around(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "orders-openapi.yaml").write_text(TURNED_AROUND, encoding="utf-8")
+    api = registered(endpoints=None, openapi="orders-openapi.yaml")
+
+    tools = api_tools(api, base_dir=tmp_path, transport=RecordingApi().transport())
+
+    # "Anything" in place of what could not be read is harmless where it adds to what is
+    # accepted. Under "exactly one of", "not" and "if" it would refuse every call.
+    bodies = {tool.spec.name: tool.spec.parameters["properties"]["body"] for tool in tools}
+    assert bodies["api.orders.POST /one-of"] == {}
+    assert bodies["api.orders.POST /not"] == {}
+    assert bodies["api.orders.POST /if"] == {}
+    assert bodies["api.orders.POST /any-of"] == {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}, "far": {}},
+    }
+    for tool in tools:
+        call = ToolCall("c", tool.spec.name, '{"body": {"count": 1}}')
+        reply = Reply(Message("assistant", "", (call,)), "tool_calls")
+        assert check_calls(reply, [tool.spec])[0].problem is None, tool.spec.name
 
 
 def masked_page(written: str) -> str:
@@ -1313,3 +1390,43 @@ async def test_ac_014_1_key_is_hidden_in_a_long_answer_by_the_tool_that_carries_
     assert outcome.content.startswith('{"status": 401, "body": "sent with *** and so on and')
     assert outcome.content.endswith("(cut: the first 20000 characters of a longer text)")
     assert not any(part in outcome.content for part in ARRIVES[kind][1].split()[-1:])
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("kind", ["bearer", "header", "basic"])
+async def test_ac_014_1_key_is_hidden_where_it_stands_without_the_word_before_it(
+    kind: str,
+) -> None:
+    carried = ARRIVES[kind][1].split()[-1]
+    fake = RecordingApi(page=f"the key {carried} is not valid".encode(), page_kind="text/plain")
+    registry = Registry(Redactor([]))
+    for tool in api_tools(registered(auth=AUTH[kind]), transport=fake.transport()):
+        registry.add(tool)
+
+    outcome = await registry.call("api.orders.GET /page", {})
+
+    assert json.loads(outcome.content) == {"status": 401, "body": "the key *** is not valid"}
+
+
+@pytest.mark.ac("AC-004-1")
+async def test_ac_004_1_key_of_several_words_is_hidden_whole_and_not_word_by_word() -> None:
+    env = {"ORDERS_KEY": "Zq9Kx7Lm2Pw4 orders"}
+    auth = {"type": "header", "header": "X-Api-Key", "value": "${ORDERS_KEY}"}
+    api = Api.model_validate(
+        {
+            "name": "orders",
+            "base_url": f"https://{HOST}",
+            "auth": auth,
+            "endpoints": [{"method": "GET", "path": "/page"}],
+            "default_class": "read",
+        },
+        context={"env": env},
+    )
+    page = "no orders for the key Zq9Kx7Lm2Pw4 orders"
+    registry = Registry(Redactor([]))
+    for tool in api_tools(api, transport=RecordingApi(page=page.encode()).transport()):
+        registry.add(tool)
+
+    outcome = await registry.call("api.orders.GET /page", {})
+
+    assert json.loads(outcome.content)["body"] == "no orders for the key ***"

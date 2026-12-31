@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import traceback
+import tracemalloc
 import warnings
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -1122,6 +1123,98 @@ def test_ac_014_1_written_data_stays_data_whatever_is_in_it() -> None:
     # JSON has no key that is a tuple: json.dumps refuses one, and so does this.
     with pytest.raises(TypeError):
         redactor.written({("a", "b"): 1}, 10_000)
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_data_nested_too_deeply_in_mappings_is_cut_when_written() -> None:
+    nested: Any = {"innermost": FIRST}
+    for _ in range(150):
+        nested = {"inside": nested}
+
+    written = Redactor([SECOND]).written(nested, 10_000)
+
+    depth = 0
+    inside = json.loads(written)
+    while isinstance(inside, dict):
+        depth += 1
+        inside = inside["inside"]
+    assert (depth, inside) == (100, "(nested too deeply to show)")
+    assert FIRST not in written
+
+
+def masked_one_place_at_a_time(text: str, secret: str) -> str:
+    """The text with the secret masked wherever it stands, worked out the slow way: every
+    place looked at in turn, one that overlaps or touches the one before sharing its mask."""
+    masked: list[list[int]] = []
+    for at in range(len(text)):
+        if text.startswith(secret, at):
+            if masked and at <= masked[-1][1]:
+                masked[-1][1] = at + len(secret)
+            else:
+                masked.append([at, at + len(secret)])
+    shown: list[str] = []
+    done = 0
+    for start, end in masked:
+        shown += [text[done:start], MASK]
+        done = end
+    return "".join([*shown, text[done:]])
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("secret", ["00000000", "abababab", "aabaabaab", "xyxyxyxyx-1"])
+def test_ac_014_1_secret_that_runs_into_itself_is_masked_as_far_as_it_goes(secret: str) -> None:
+    redactor = Redactor([secret])
+    rng = random.Random(secret)
+    units = [secret[0], secret[:2], secret[:3], secret, secret[1:], "-", " "]
+    for _ in range(400):
+        text = "".join(rng.choice(units) for _ in range(rng.randint(0, 30)))
+
+        assert redactor.text(text) == masked_one_place_at_a_time(text, secret), text
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_long_run_of_one_character_does_not_take_the_memory() -> None:
+    # A secret of one character repeated stands at every place of a long run of it.
+    redactor = Redactor(["00000000", "abababab", "!!!!!!!!"])
+    run = "0" * 2_000_000 + " " + "ab" * 1_000_000 + " " + "!" * 1_000_000
+
+    tracemalloc.start()
+    try:
+        whole = redactor.text(f"see {run} here")
+        head = redactor.head(f"see {run} here", 20_000)
+        _, most = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert whole == head == "see *** *** *** here"
+    assert most < 60_000_000  # the text itself is five million characters
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_long_run_of_a_sign_takes_no_longer_than_one_of_a_letter() -> None:
+    # A sign can be written in several ways, which are looked for with patterns. A run of
+    # it is not gone through place by place for each of them.
+    letters, signs = Redactor(["aaaaaaaa"]), Redactor(["!!!!!!!!"])
+    shown: list[str] = []
+
+    of_a_letter = seconds(lambda: shown.append(letters.text("see " + "a" * 600_000 + " here")))
+    of_a_sign = seconds(lambda: shown.append(signs.text("see " + "!" * 600_000 + " here")))
+
+    assert shown == ["see *** here", "see *** here"]
+    assert of_a_sign < 50 * of_a_letter + 0.05
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_secret_that_runs_on_in_another_writing_is_masked_to_its_end() -> None:
+    # A long run of the secret as it is, and right after it the secret going on in an
+    # encoding: the end of the run and what follows are one more place of the secret.
+    redactor = Redactor(["!!!!!!!!"])
+    for run in range(8, 400, 7):
+        for more in range(1, 8):
+            text = "see " + "!" * run + "%21" * more + " here"
+
+            assert redactor.text(text) == "see *** here", (run, more)
+            assert redactor.head(text, 12) == "see *** here", (run, more)
 
 
 @pytest.mark.ac("AC-014-1")

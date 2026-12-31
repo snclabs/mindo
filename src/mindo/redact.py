@@ -43,6 +43,8 @@ _URL_SAFE = str.maketrans("+/", "-_")
 # One base64 character, and the padding, however they are written.
 _PACKED = r"(?:%(?:25)?2[BbFf]|\\/|[A-Za-z0-9+/_-])"
 _PACKED_WIDEST = 5
+# No encoding writes one character in more than this many: four bytes, each as "%25XX".
+_WIDEST = 20
 _PACKED_BEFORE = re.compile(_PACKED + r"\Z")
 _PACKED_AFTER = re.compile(_PACKED + r"?(?:=|%(?:25)?3[Dd]){0,2}")
 
@@ -147,18 +149,48 @@ class _Needle:
         return self._patterns
 
     def places(self, text: str) -> Iterator[tuple[int, int]]:
-        """Every place it stands in the text, places that overlap included."""
+        """Every stretch of the text it stands in.
+
+        Places that overlap or touch are given as one stretch. A secret that is one
+        character repeated stands at every place of a long run of that character; given
+        one by one, those places would take far more room than the text.
+        """
         if not all(run in text for run in self.runs):
             return
-        at = text.find(self.text)
-        while at != -1:
-            yield at, at + len(self.text)
-            at = text.find(self.text, at + 1)
+        size = len(self.text)
+        as_it_is: list[tuple[int, int]] = []
+        start = text.find(self.text)
+        while start != -1:
+            end = start + size
+            while True:
+                # The last place that starts inside the stretch or right at its end.
+                further = text.rfind(self.text, end - size + 1, end + size)
+                if further == -1:
+                    break
+                end = further + size
+            as_it_is.append((start, end))
+            yield start, end
+            start = text.find(self.text, end + 1)
+        widest = _WIDEST * size
         for pattern in self._written():
+            # A pattern finds the secret as it is as well. Inside a stretch found above,
+            # a place that ends before the stretch does adds nothing: those are not
+            # looked for one by one, only the ones near enough its end to reach past it.
+            stretches = iter(as_it_is)
+            stretch = next(stretches, None)
+            at = 0
             found = pattern.search(text)
             while found is not None:
-                yield found.span()
-                found = pattern.search(text, found.start() + 1)
+                start, end = found.span()
+                while found is not None and found.start() <= end:
+                    end = max(end, found.end())
+                    at = found.start() + 1
+                    while stretch is not None and stretch[1] - widest <= at:
+                        stretch = next(stretches, None)
+                    if stretch is not None and stretch[0] <= at:
+                        at = stretch[1] - widest
+                    found = pattern.search(text, at)
+                yield start, end
 
 
 def _address_parts(value: str) -> Iterator[str]:

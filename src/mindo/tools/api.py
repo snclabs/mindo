@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 
 import httpx
 import yaml
@@ -32,7 +32,9 @@ _REDIRECTS = (301, 302, 303, 307, 308)
 _VARIABLE = re.compile(r"\{([^{}/]+)\}")
 _CHARSET = re.compile(r"charset\s*=\s*\"?([\w.:-]+)", re.IGNORECASE)
 # An escape that some older servers undo besides the usual one: "%u002f" for "/".
-_OLD_ESCAPE = re.compile("%u([0-9a-fA-F]{4})")
+_OLD_ESCAPE = re.compile("%[uU]([0-9a-fA-F]{4})")
+# Under these words of a schema, "anything" in place of rules makes the whole refuse.
+_TURNS_AROUND = ("not", "oneOf", "if")
 _PORTS = {"http": 80, "https": 443}
 _CONNECT_SECONDS = 10.0
 _SECONDS = 60.0
@@ -122,33 +124,44 @@ def _listed(api: Api) -> list[_Endpoint]:
 
 
 def _resolved(
-    schema: Any, document: Any, left: list[int], depth: int = 0, inside: tuple[str, ...] = ()
+    schema: Any,
+    document: Any,
+    left: list[int],
+    depth: int = 0,
+    inside: tuple[str, ...] = (),
+    turned: bool = False,
 ) -> Any:
     """The schema with what it points to written in its place.
 
     A tool's rules have to stand on their own. A pointer out of the file, or to a schema
     that holds itself, becomes a schema that accepts anything. So does what is left once
     the rules have grown past a limit: pointers that each lead to several more multiply.
+
+    Where "anything" would not add to what is accepted but turn the rules around (under
+    "not", "exactly one of" and "if"), there are no rules left to give: left[0] is put
+    below zero, which the caller takes for "none of these rules".
     """
     left[0] -= 1
     if left[0] < 0:
         return {}
     if isinstance(schema, list):
-        return [_resolved(item, document, left, depth + 1, inside) for item in schema]
+        return [_resolved(item, document, left, depth + 1, inside, turned) for item in schema]
     if not isinstance(schema, dict):
         return schema
     pointer = schema.get("$ref")
     if not isinstance(pointer, str):
         return {
-            key: _resolved(value, document, left, depth + 1, inside)
+            key: _resolved(value, document, left, depth + 1, inside, turned or key in _TURNS_AROUND)
             for key, value in schema.items()
         }
-    if not pointer.startswith("#/") or pointer in inside or depth > _DEEPEST_REFERENCE:
-        return {}
-    target = _at(pointer, document)
+    target = None
+    if pointer.startswith("#/") and pointer not in inside and depth <= _DEEPEST_REFERENCE:
+        target = _at(pointer, document)
     if target is None:
+        if turned:
+            left[0] = -1
         return {}
-    return _resolved(target, document, left, depth + 1, (*inside, pointer))
+    return _resolved(target, document, left, depth + 1, (*inside, pointer), turned)
 
 
 def _at(pointer: str, document: Any) -> Any:
@@ -289,16 +302,55 @@ def _described(api: Api, base_dir: Path | None) -> list[_Endpoint]:
     return endpoints
 
 
-def _key_headers(auth: ApiAuth) -> dict[str, str]:
-    """The headers that carry the key of the API."""
+def _key(auth: ApiAuth) -> tuple[dict[str, str], list[str]]:
+    """The headers that carry the key of the API, and the key in each form it is carried
+    in. The key and nothing else: not the word "Bearer" or "Basic" on its own, and not one
+    word of a key that is several."""
     if auth.type == "bearer" and auth.token is not None:
-        return {"Authorization": f"Bearer {auth.token.reveal().strip()}"}
+        token = auth.token.reveal().strip()
+        return {"Authorization": f"Bearer {token}"}, [f"Bearer {token}", token]
     if auth.type == "header" and auth.header and auth.value is not None:
-        return {auth.header: auth.value.reveal().strip()}
+        value = auth.value.reveal().strip()
+        return {auth.header: value}, [value]
     if auth.type == "basic" and auth.password is not None:
-        pair = f"{auth.username or ''}:{auth.password.reveal()}".encode()
-        return {"Authorization": "Basic " + base64.b64encode(pair).decode("ascii")}
-    return {}
+        password = auth.password.reveal()
+        packed = base64.b64encode(f"{auth.username or ''}:{password}".encode()).decode("ascii")
+        return {"Authorization": f"Basic {packed}"}, [f"Basic {packed}", packed, password]
+    return {}, []
+
+
+def _read_loosely(raw: bytes) -> str:
+    """The bytes as a careless decoder reads them: one that takes a character written in
+    more bytes than it needs, such as "%C0%AF" for "/"."""
+    read: list[str] = []
+    at = 0
+    while at < len(raw):
+        lead = raw[at]
+        more = 1 if 0xC0 <= lead < 0xE0 else 2 if 0xE0 <= lead < 0xF0 else 3 if lead >= 0xF0 else 0
+        tail = raw[at + 1 : at + 1 + more]
+        code = lead & (0x3F >> more) if more else lead
+        if lead >= 0xF8 or len(tail) != more or any(not 0x80 <= byte < 0xC0 for byte in tail):
+            code, tail = (lead if lead < 0x80 else 0xFFFD), b""
+        for byte in tail:
+            code = (code << 6) | (byte & 0x3F)
+        read.append(chr(code) if code < 0x110000 else chr(0xFFFD))
+        at += 1 + len(tail)
+    return "".join(read)
+
+
+# Bytes that are no text once an escape is undone: one server puts a mark there, another
+# leaves them out, a third makes of them what it can.
+_WAYS_TO_READ = (
+    lambda raw: raw.decode("utf-8", "replace"),
+    lambda raw: raw.decode("utf-8", "ignore"),
+    _read_loosely,
+)
+
+
+def _unfit(reading: str) -> bool:
+    """Whether a value, read this way, is more or less than one part of a path."""
+    apart = any(c in "/\\" or unicodedata.category(c) in ("Cc", "Cs") for c in reading)
+    return apart or reading.split(";")[0] in ("", ".", "..")
 
 
 def _one_part(value: Any) -> str | None:
@@ -314,19 +366,17 @@ def _one_part(value: Any) -> str | None:
     if isinstance(value, bool) or not isinstance(value, str | int):
         return None
     text = str(value)
-    readings = [text]
-    # Bytes that are no text when an escape is undone: one server puts a mark there,
-    # another leaves them out. Neither reading may stop the others from being looked at.
-    for stray_bytes in ("replace", "ignore"):
+    if _unfit(text):
+        return None
+    for read in _WAYS_TO_READ:
         reading = text
         for _ in range(2):
             reading = _OLD_ESCAPE.sub(lambda found: chr(int(found.group(1), 16)), reading)
-            reading = unicodedata.normalize("NFKC", unquote(reading, errors=stray_bytes))
-            readings.append(reading)
-    for reading in readings:
-        unfit = any(c in "/\\" or unicodedata.category(c) in ("Cc", "Cs") for c in reading)
-        if unfit or reading.split(";")[0] in ("", ".", ".."):
-            return None
+            if _unfit(reading):
+                return None
+            reading = unicodedata.normalize("NFKC", read(unquote_to_bytes(reading)))
+            if _unfit(reading):
+                return None
     return quote(text, safe="")
 
 
@@ -380,13 +430,9 @@ class _Caller:
             base.port or _PORTS[base.scheme],
         )
         self._prefix = base.path.rstrip("/")
-        self._key = _key_headers(api.auth)
+        self._key, carried = _key(api.auth)
         # The key is hidden in whatever comes back, also where the redactor of the registry
-        # would not know it: a short password inside a Basic header. The key and nothing
-        # else: not the word "Bearer" or "Basic" in front of it.
-        carried = [part for value in self._key.values() for part in (value, value.split()[-1])]
-        if api.auth.password is not None:
-            carried.append(api.auth.password.reveal())
+        # would not know it: a short password inside a Basic header.
         self.own = Redactor(carried)
         self._http = httpx.AsyncClient(
             transport=transport, timeout=httpx.Timeout(_SECONDS, connect=_CONNECT_SECONDS)
