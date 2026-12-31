@@ -45,3 +45,7 @@ in one process.
 - [ ] Task loop: plan, execute, verify, report
 - [ ] Document generation: PDF, PowerPoint, Excel, Word
 - [ ] Monitoring, problem reports and improvement proposals
+
+## License
+
+[Apache License 2.0](LICENSE)

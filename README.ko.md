@@ -39,3 +39,7 @@ Python을 쓰고 [uv](https://docs.astral.sh/uv/)로 관리합니다. Python은 
 - [ ] 작업 루프: 계획, 실행, 검증, 보고
 - [ ] 문서 생성: PDF, PowerPoint, Excel, Word
 - [ ] 감시, 문제 보고, 개선 제안
+
+## 라이선스
+
+[Apache License 2.0](LICENSE)
