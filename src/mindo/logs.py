@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from types import TracebackType
 from typing import Any, TextIO, cast
 
-from mindo.redact import Redactor, without_excerpts
+from mindo.redact import Redactor
 
 _FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -34,7 +34,7 @@ class RedactingFormatter(logging.Formatter):
                 f"{record.levelname} {record.name} a log call that does not fit together: "
                 f"{record.msg!r} {record.args!r}"
             )
-        return self._redactor.text(without_excerpts(line))
+        return self._redactor.text(line)
 
 
 class _Handler(logging.StreamHandler[TextIO]):
@@ -52,7 +52,7 @@ class _HidingStream:
         self._redactor = redactor
 
     def write(self, text: str) -> int:
-        self.plain.write(self._redactor.text(without_excerpts(text)))
+        self.plain.write(self._redactor.text(text))
         return len(text)
 
     def writelines(self, lines: Iterable[str]) -> None:

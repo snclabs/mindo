@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mindo.llm.base import ToolSpec
-from mindo.redact import Redactor, without_excerpts
+from mindo.redact import Redactor
 from mindo.tools.base import Outcome, Tool
 from mindo.tools.policy import as_written, decide, describe, fingerprint
 
@@ -20,7 +20,7 @@ class Registry:
     """Every tool mindo has. A tool is run through call() and in no other way."""
 
     def __init__(self, redactor: Redactor) -> None:
-        self._redactor = redactor
+        self.redactor = redactor
         self._tools: dict[str, Tool] = {}
         # For the tools that bring a redactor of their own: one that hides both its
         # secrets and the registry's.
@@ -31,7 +31,7 @@ class Registry:
         if tool.spec.name in self._tools:
             raise ValueError(f"a tool named {tool.spec.name} is registered already")
         if tool.redactor is not None and tool.redactor not in self._joined:
-            self._joined[tool.redactor] = self._redactor.also(tool.redactor)
+            self._joined[tool.redactor] = self.redactor.also(tool.redactor)
         self._tools[tool.spec.name] = tool
 
     def specs(self, *, forbidden_too: bool = False) -> list[ToolSpec]:
@@ -73,7 +73,7 @@ class Registry:
 
     def _failure(self, error: BaseException, redactor: Redactor) -> str:
         try:
-            return self._shown(f"{type(error).__name__}: {without_excerpts(str(error))}", redactor)
+            return self._shown(f"{type(error).__name__}: {error}", redactor)
         except Exception:
             return type(error).__name__  # an error that cannot even be printed
 
@@ -96,13 +96,13 @@ class Registry:
         if tool is None:
             try:
                 # Hidden first and cut afterwards: a cut through a secret leaves part of it.
-                shown = self._redactor.text(str(name))[:_LONGEST_NAME]
+                shown = self.redactor.text(str(name))[:_LONGEST_NAME]
             except Exception:
                 shown = type(name).__name__
             return Outcome("unknown_tool", f'No tool is named "{shown}".')
         if tool.action_class == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)  # whatever the arguments are
-        redactor = self._redactor if tool.redactor is None else self._joined[tool.redactor]
+        redactor = self.redactor if tool.redactor is None else self._joined[tool.redactor]
         try:
             # The arguments are written down once, as JSON. What is judged, described,
             # approved and run is that one writing of them: they cannot be changed under

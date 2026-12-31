@@ -5,23 +5,33 @@ encoding (once, or twice over), the backslash escapes of JSON and repr, XML and 
 entities, or base64 of any text that holds it. A secret that JSON wrote twice is hidden
 when the first writer was one of the common ones.
 
-It is not hidden once it has been changed in another way: hashed, compressed, written in
-hexadecimal, cut over several texts, or wrapped over lines inside base64. Letters, digits
-and "-._" are looked for as they are, never in an escaped form.
+A piece of a secret that somebody has cut is hidden too, as long as it can be told from
+ordinary words: see _Pieces.
+
+A secret is not hidden once it has been changed in another way: hashed, compressed, or
+written in hexadecimal. Letters, digits and "-._" are looked for as they are, never in an
+escaped form.
 """
 
 import base64
+import itertools
 import json
 import re
 import string
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 MASK = "***"
 # A part of a secret (the password in an address, one line of a key, its base64 form) is
 # hidden on its own only from this length on; a shorter one would hide ordinary words.
 _SHORTEST_PART = 8
+# From this oddness on, a piece of that length is taken for one of a key: see _oddness().
+_ODD_AS_A_KEY = 2
+# Next to the mark that something was left out, this much of a secret is enough.
+_SHORTEST_AT_A_MARK = 4
+# What was left may be in quotes: 'like th'... 20 more characters.
+_MARK = re.compile(r"['\"]?[\[(<]?(?:\.{3,}|…)[\])>]?")
 _DEEPEST = 100
 _TOO_DEEP = "(nested too deeply to show)"
 _UNSHOWN = "(a value that cannot be shown)"
@@ -38,9 +48,9 @@ _MARKUP = {
     chr(0x2028): "\\u2028",
     chr(0x2029): "\\u2029",
 }
-# "Token 9944b0...": what a header holds where a key goes with the name of its scheme.
-_WITH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,19} +(\S+)")
-_EXCERPT = re.compile(r"input_value=.*, input_type=")
+# "Token 9944b0...": what a header holds where a key goes with the name of its scheme. A
+# second one of nothing but letters is taken for a word.
+_WITH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,19}\s+(?![A-Za-z]+\Z)(\S+)")
 _ARMOR = "-----"
 _URL_SAFE = str.maketrans("+/", "-_")
 # One base64 character, and the padding, however they are written.
@@ -289,16 +299,156 @@ def _masked(text: str, places: list[tuple[int, int]]) -> str:
     return "".join(shown)
 
 
-def without_excerpts(text: str) -> str:
-    """The text without the values that a validation error of pydantic shows in it.
+def _oddness(before: str, after: str) -> int:
+    """How much two characters in a row look like those of a key, not of ordinary words.
 
-    It shows a long value with the middle left out. A secret that was cut so is not
-    recognised any more, and more than half of it can be left. So this goes before a
-    redactor, wherever the words of an error that somebody else has made are passed on.
+    There a digit follows a letter now and then ("worker1"), and a capital follows a small
+    letter ("myPage"), but hardly ever a letter follows a digit.
     """
-    if "input_value=" not in text:
-        return text
-    return _EXCERPT.sub("input_value=(not shown), input_type=", text)
+    if before.isdigit():
+        return 2 if after.isalpha() else 0
+    if before.isalpha() and (after.isdigit() or (before.islower() and after.isupper())):
+        return 1
+    return 0
+
+
+def _like_a_key(text: str) -> Iterator[str]:
+    """Every eight characters of the text that look like those of a key."""
+    so_far = [0, *itertools.accumulate(map(_oddness, text, text[1:], strict=False))]
+    for at in range(len(text) - _SHORTEST_PART + 1):
+        if so_far[at + _SHORTEST_PART - 1] - so_far[at] >= _ODD_AS_A_KEY:
+            yield text[at : at + _SHORTEST_PART]
+
+
+def _cut_forms(part: str) -> set[str]:
+    """The part as those write it who show a value shortened: as Python does, as JSON, or as
+    it stands in an address.
+
+    The backslashes are left out, and are not looked at in the text either: each writer
+    that puts one inside the other adds some, and not always the same ones.
+    """
+    data = _as_bytes(part)
+    forms = {part, repr(part)[1:-1], repr(data)[2:-1], *_json_forms(part)}
+    forms |= {quote(data), quote(data, safe=""), quote_plus(data)}
+    return {form.replace("\\", "") for form in forms}
+
+
+class _Pieces:
+    """Finds pieces of the secrets: what is left of one where somebody has cut it.
+
+    An error shows a long value with its middle left out, a console wraps a line in the
+    middle of a key, a log is shortened. Whoever does it, before the text gets here, the
+    secret does not stand in the text any more, and most of it can still be read.
+
+    A piece of eight characters or more is found wherever it stands, unless it looks like
+    ordinary words: a secret can have a path, the name of a host or a word in it, and
+    those stay readable. Next to the mark of a cut ("..."), where a secret begins or ends
+    there, four characters are enough, whatever they look like.
+    """
+
+    __slots__ = ("_begin", "_eights", "_end", "_escaped", "_fours", "_hints", "longest")
+
+    def __init__(self, secrets: Iterable[str]) -> None:
+        self._eights: set[str] = set()  # every eight characters that look like a key's
+        self._fours: set[str] = set()  # every four characters of a secret, in any form
+        self._begin: set[str] = set()  # the first four of one
+        self._end: set[str] = set()  # and the last four
+        self._escaped: set[str] = set()  # secrets that are escaped, without backslashes
+        self.longest = 0  # how far from the mark of a cut a piece is followed
+        size = _SHORTEST_AT_A_MARK
+        for part in {part for secret in secrets for part in _parts(secret)}:
+            packed = set(_base64_cores(part))
+            # Base64 of one address begins like that of every other.
+            for text in part.split() if "://" in part else {*part.split(), *packed}:
+                self._eights.update(_like_a_key(text))
+            for text in packed | _cut_forms(part):
+                if len(text) >= size:
+                    # Up to three backslashes for each character of it.
+                    self.longest = max(self.longest, 4 * len(text))
+                    self._begin.add(text[:size])
+                    self._end.add(text[-size:])
+                    self._fours.update(text[at : at + size] for at in range(len(text) - size + 1))
+            if not _PLAIN.issuperset(part):
+                self._escaped |= {form for form in _cut_forms(part) if len(form) >= size}
+        # Every four characters of those eight.
+        starts = range(_SHORTEST_PART - size + 1)
+        self._hints = {eight[at : at + size] for eight in self._eights for at in starts}
+
+    def places(self, text: str) -> Iterator[tuple[int, int]]:
+        """Every stretch of the text that is a piece of a secret."""
+        yield from self._anywhere(text)
+        yield from self._at_marks(text)
+        if self._escaped and "\\" in text:
+            yield from self._all_of_one(text)
+
+    def _all_of_one(self, text: str) -> Iterator[tuple[int, int]]:
+        """Whole secrets that several writers have escaped, one after the other."""
+        bare = text.replace("\\", "")
+        stands_at: list[int] | None = None  # where each character of that is in the text
+        for form in self._escaped:
+            start = end = 0
+            at = bare.find(form)
+            while at != -1:
+                if stands_at is None:
+                    stands_at = [i for i, char in enumerate(text) if char != "\\"]
+                begins, ends = stands_at[at], stands_at[at + len(form) - 1] + 1
+                if ends - begins <= self.longest:
+                    if begins > end:
+                        if end:
+                            yield start, end
+                        start = begins
+                    end = ends
+                at = bare.find(form, at + 1)
+            if end:
+                yield start, end
+
+    def _anywhere(self, text: str) -> Iterator[tuple[int, int]]:
+        # Eight characters hold four that start at a multiple of five. Only around those
+        # that stand in a secret are the eight characters looked up.
+        four, eight = _SHORTEST_AT_A_MARK, _SHORTEST_PART
+        apart = eight - four + 1
+        start = end = 0
+        for hint in range(0, len(text) - four + 1, apart):
+            if text[hint : hint + four] not in self._hints:
+                continue
+            for at in range(max(0, hint - apart + 1), hint + 1):
+                if text[at : at + eight] in self._eights:
+                    if at > end:
+                        if end:
+                            yield start, end
+                        start = at
+                    end = at + eight
+        if end:
+            yield start, end
+
+    def _at_marks(self, text: str) -> Iterator[tuple[int, int]]:
+        for mark in _MARK.finditer(text):
+            start, end = mark.span()
+            first = last = None
+            four = ""
+            for at in range(start - 1, max(0, start - self.longest) - 1, -1):
+                if text[at] == "\\":
+                    continue
+                four = text[at] + four[: _SHORTEST_AT_A_MARK - 1]
+                if len(four) == _SHORTEST_AT_A_MARK:
+                    if four not in self._fours:
+                        break
+                    if four in self._begin:
+                        first = at
+            four = ""
+            for at in range(end, min(len(text), end + self.longest)):
+                if text[at] == "\\":
+                    continue
+                four = four[1 - _SHORTEST_AT_A_MARK :] + text[at]
+                if len(four) == _SHORTEST_AT_A_MARK:
+                    if four not in self._fours:
+                        break
+                    if four in self._end:
+                        last = at + 1
+            if first is not None:
+                yield first, start
+            if last is not None:
+                yield end, last
 
 
 def _as_key(key: Any) -> str:
@@ -313,7 +463,7 @@ def _as_key(key: Any) -> str:
 class Redactor:
     """Replaces every registered secret with a mask, in text and in nested data."""
 
-    __slots__ = ("_known", "_needles", "_reach", "_shortest")
+    __slots__ = ("_cut", "_known", "_needles", "_reach", "_shortest")
 
     def __init__(self, secrets: Iterable[str]) -> None:
         self._known = frozenset(secret for secret in secrets if secret.strip())
@@ -324,10 +474,12 @@ class Redactor:
                 packed[text] = packed.get(text, False) or is_packed
                 encodings.setdefault(text, {}).update(dict.fromkeys(spells))
         self._needles = tuple(_Needle(text, packed[text], encodings[text]) for text in packed)
+        self._cut = _Pieces(self._known)
         # The most characters a secret can take up as an encoding writes it: no way of
         # writing one character is longer than 20 (four bytes, each as "%25XX"), and
         # base64 is widened by a few characters on either side.
-        self._reach = max((24 * len(needle.text) + 16 for needle in self._needles), default=0)
+        widest = max((24 * len(needle.text) for needle in self._needles), default=0)
+        self._reach = max(widest, self._cut.longest) + 16
         # And the fewest: every way of writing a character takes one character at least.
         self._shortest = min((len(needle.text) for needle in self._needles), default=0)
 
@@ -344,13 +496,14 @@ class Redactor:
 
     def _places(self, text: str) -> list[tuple[int, int]]:
         """Where secrets stand in the text, in order."""
-        if len(text) < self._shortest:
-            return []  # most of what a tool gives back is short words and numbers
-        return sorted(
-            _widened(text, *place) if needle.packed else place
-            for needle in self._needles
-            for place in needle.places(text)
-        )
+        places = list(self._cut.places(text))
+        if len(text) >= self._shortest:  # most of what a tool gives back is short words
+            places += (
+                _widened(text, *place) if needle.packed else place
+                for needle in self._needles
+                for place in needle.places(text)
+            )
+        return sorted(places)
 
     def text(self, text: str) -> str:
         """The text with every secret in it replaced by the mask."""

@@ -5,8 +5,11 @@ description = "A self-directed AI agent that watches your messenger, takes reque
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "anyio>=4.10",
     "httpx>=0.28",
+    "httpx2>=2.18",
     "jsonschema>=4.23",
+    "mcp>=2.4",
     "pydantic>=2.14",
     "pyyaml>=6",
     "referencing>=0.37",

@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import reprlib
 import signal
 import stat
 import string
@@ -37,6 +38,7 @@ from mindo.redact import MASK, Redactor
 
 FIRST = "Zq9Kx7Lm2Pw4"
 SECOND = "Ab3Cd5Ef7Gh9"
+LONG = "ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jg0SaQeUi"
 # Every kind of character an encoder treats in its own way.
 AWKWARD = 'p@ss/w+rd "1"=\\x&<y>\'z~%41 é키😀\t!'
 DATABASE = "postgresql://mindo:db-pass%40word-1@db.internal:5432/mindo?sslmode=require"
@@ -456,7 +458,7 @@ def log() -> tuple[logging.Logger, io.StringIO]:
     out = io.StringIO()
     handler = logging.StreamHandler(out)
     handler.setFormatter(
-        RedactingFormatter(Redactor([FIRST]), "%(levelname)s %(name)s %(message)s")
+        RedactingFormatter(Redactor([FIRST, LONG]), "%(levelname)s %(name)s %(message)s")
     )
     # A logger of its own, outside the tree: the test runner adds its handlers to every
     # logger in the tree, and those fail the test on a broken log call before ours is read.
@@ -483,9 +485,6 @@ def test_ac_014_1_log_lines_hide_secrets(log: tuple[logging.Logger, io.StringIO]
     assert shown.count(MASK) == 5
     assert "RuntimeError: refused ***" in shown
     assert "INFO mindo.test.redact calling with *** and {'token': '***'}" in shown
-
-
-LONG = "ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jg0SaQeUi"
 
 
 def pieces_in(text: str, secret: str = LONG, size: int = 8) -> list[str]:
@@ -516,6 +515,176 @@ def test_ac_014_1_part_of_a_value_that_an_error_shows_is_not_logged(
     assert "input_type=str" in shown
 
 
+KEYS = {
+    "a key": LONG,
+    "a long key": (
+        "github_pat_11BQ7ZK3A0vX9dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5kL7nP9rS1uV3xY5zA7cD9fG1iJ3lM5oQ"
+    ),
+    "capitals and digits": "AKIA3QZT7VXK2MNPRB5CDFGH6JLW4SYE",
+    "a signed token": (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IndpaWkifQ"
+        ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"
+    ),
+    "hexadecimal": "9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b",
+    "with signs": "wJalrXUtnFEMI/K7MDENG+bPxRfiCY3EXAMPLE9KEY==",
+    "with quotes": "Zq9K'x7Lm\"2Pw4Rt6Y'b8Nc1Vd3\\Hf5Jg0SaQeUi",
+    "a password": "w\"^S+t[[b0-#RR!tr|_q&'x/Vd3\\k",
+    "words with a quote": "winter-lantern-o'clock-seven-harbour",
+    "in Korean": "겨울-등불-일곱-항구-열쇠-바다",
+    "digits": "8413960275531864207795316284",
+    "with a scheme": f"Token {LONG}",
+    "in an address": f"postgresql://mindo:{LONG}@db.internal:5432/mindo",
+    "a pass phrase": "correct-horse-battery-staple-and-seven-more-words",
+}
+
+
+# Pieces of these cannot be told from ordinary text but next to the mark of a cut.
+LIKE_WORDS = ("a pass phrase", "a password", "words with a quote", "in Korean", "digits")
+
+
+def shown_by_an_error(value: Any) -> str:
+    with pytest.raises(ValidationError) as error:
+        TypeAdapter(int).validate_python(value)
+    return str(error.value)
+
+
+def folded(text: str, width: int) -> str:
+    return "\n".join(text[at : at + width] for at in range(0, len(text), width))
+
+
+# How others shorten a value that they show. The first ones leave a mark where they cut.
+CUT_WITH_A_MARK: dict[str, Callable[[str], str]] = {
+    "error": lambda key: shown_by_an_error({"api_key": key}),
+    "error, long before": lambda key: shown_by_an_error(f"sent to the server with the key {key}"),
+    "error, long after": lambda key: shown_by_an_error([key, "and", "more", "of", "the", "same"]),
+    "error in JSON": lambda key: json.dumps({"detail": shown_by_an_error({"api_key": key})}),
+    "error, wrapped": lambda key: folded(shown_by_an_error({"api_key": key}), 80),
+    "error, cut again": lambda key: shown_by_an_error({"api_key": key}).partition(", input_t")[0],
+    # A text that is JSON already is written by the error as Python does, and cut then.
+    "JSON in an error, more after": lambda key: shown_by_an_error(
+        json.dumps({"key": key, "and": "more of the same after it"})
+    ),
+    "JSON in an error, more before": lambda key: shown_by_an_error(
+        json.dumps({"user": "mindo and others before it", "key": key})
+    ),
+    "JSON for a page in an error": lambda key: shown_by_an_error(
+        json.dumps({"key": key, "and": "more"}, ensure_ascii=False)
+        .replace("/", "\\/")
+        .replace("&", "\\u0026")
+    ),
+    "JSON in JSON in an error": lambda key: shown_by_an_error(
+        json.dumps({"key": json.dumps([key, "and more of the same after it"])})
+    ),
+    "bytes in an error": lambda key: shown_by_an_error(f"sent the bytes {key.encode()!r}"),
+    "repr": lambda key: reprlib.repr({"key": key}),
+    "by a console": lambda key: f"key {key[:20]!r}... {len(key) - 20} more characters",
+    "one character": lambda key: f"key {key[:20]}… refused",
+    "in brackets": lambda key: f"key {key[:10]}[...]{key[-10:]} refused",
+    "in a query": lambda key: f"GET /pages?key={quote(key, safe='')[:22]}... failed",
+    "base64": lambda key: f"Authorization: Basic {base64.b64encode(key.encode()).decode()[:30]}...",
+}
+CUT_WITHOUT_A_MARK: dict[str, Callable[[str], str]] = {
+    "start": lambda key: f"key {key[:-7]}",
+    "end": lambda key: f"{key[7:]} refused",
+    "middle": lambda key: f"part {key[5:-5]} of it",
+    "wrapped": lambda key: folded(f"the server refused the key {key} for this page", 40),
+    "counted": lambda key: f"key {key[:20]!r}+{len(key) - 20}",
+}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("cut", CUT_WITH_A_MARK)
+@pytest.mark.parametrize("kind", KEYS)
+def test_ac_014_1_what_is_left_of_a_secret_that_someone_has_cut_is_masked(
+    kind: str, cut: str
+) -> None:
+    key = KEYS[kind]
+    said = CUT_WITH_A_MARK[cut](key)
+    redactor = Redactor([key])
+
+    shown = redactor.text(said)
+
+    # Four characters are enough next to the mark of a cut, whatever the secret is like.
+    written = [key, json.dumps(key)[1:-1], repr(key.encode())[2:-1]]
+    if cut == "in a query":
+        written.append(quote(key, safe=""))
+    if cut == "base64":
+        written.append(base64.b64encode(key.encode()).decode())
+    for form in written:  # however often it is escaped, it can be read all the same
+        assert pieces_in(re.sub(r"[\s\\]", "", shown), re.sub(r"[\s\\]", "", form), 6) == []
+    assert redactor.head(said, len(said)) == shown
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("cut", CUT_WITHOUT_A_MARK)
+@pytest.mark.parametrize("kind", [kind for kind in KEYS if kind not in LIKE_WORDS])
+def test_ac_014_1_piece_of_a_key_is_masked_wherever_it_stands(kind: str, cut: str) -> None:
+    key = KEYS[kind]
+    # What says of which kind a key is, in front of it, is no part of the secret.
+    secret = {"with a scheme": LONG, "in an address": LONG}.get(kind, key)
+    secret = secret.removeprefix("github_pat_").removeprefix("ghp_")
+
+    for said in (key, secret):
+        shown = Redactor([key]).text(CUT_WITHOUT_A_MARK[cut](said))
+
+        assert pieces_in(shown, secret) == []
+    assert MASK in shown
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_line_of_a_key_file_that_was_cut_is_masked() -> None:
+    redactor = Redactor([PEM])
+
+    assert redactor.text(f"line {PEM_LINES[1][4:28]} is not valid") == "line *** is not valid"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_piece_of_base64_that_holds_a_key_is_masked() -> None:
+    written = base64.b64encode(f"user:{LONG}".encode()).decode()
+
+    shown = Redactor([LONG]).text(f"sent {written[12:40]} to it")
+
+    assert shown == "sent *** to it"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_next_to_the_mark_of_a_cut_four_characters_are_enough() -> None:
+    redactor = Redactor(["correct-horse-battery-staple"])
+
+    assert redactor.text("key corr... refused") == "key ***... refused"
+    assert redactor.text("key cor... refused") == "key cor... refused"
+    assert redactor.text("key ...aple refused") == "key ...*** refused"
+    # Only the beginning before it and the end behind it: the rest are words.
+    assert redactor.text("a battery... or a ...horse") == "a battery... or a ...horse"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_what_a_secret_has_in_common_with_ordinary_text_stays_readable() -> None:
+    redactor = Redactor(
+        [
+            "/home/worker1/notes/work",
+            "https://hooks.example.com/services/Zq9Kx7Lm2Pw4",
+            "MyCompanyProductionPassword2031",
+            "correct-horse-battery-staple",
+            DATABASE,
+            PEM,
+        ]
+    )
+
+    for ordinary in (
+        "/home/worker1/notes/private/2031-01-31.md",
+        "see https://hooks.example.com/services/ and /services/list",
+        "a page about MyCompany: Production Password rules",
+        "a horse, a battery, and the staple of the house...",
+        "postgresql://other:5432 and db.internal:5432/other are up",
+        "-----BEGIN CERTIFICATE-----",
+        base64.b64encode(b"https://hooks.example.com/another").decode(),
+        "wait... done, (...) and so on…",
+        "." * 50,
+    ):
+        assert redactor.text(ordinary) == ordinary
+
+
 @pytest.mark.ac("AC-014-1")
 @pytest.mark.parametrize("scheme", ["Token", "Bearer", "ApiKey", "SSWS", "token"])
 def test_ac_014_1_key_written_with_its_scheme_is_a_secret_without_it_too(scheme: str) -> None:
@@ -529,10 +698,15 @@ def test_ac_014_1_key_written_with_its_scheme_is_a_secret_without_it_too(scheme:
 
 @pytest.mark.ac("AC-014-1")
 def test_ac_014_1_words_of_a_pass_phrase_stay_readable() -> None:
-    redactor = Redactor(["correct horsepower battery staple", "Zq9Kx7Lm2Pw4 orders"])
+    redactor = Redactor(
+        ["correct horsepower battery staple", "Zq9Kx7Lm2Pw4 orders", "Zq9Kx7Lm2Pw4 production"]
+    )
 
-    ordinary = "horsepower and a battery for two orders"
+    ordinary = "horsepower and a battery for two orders in production"
     assert redactor.text(ordinary) == ordinary
+    # But what follows the name of a scheme and is more than a word is a key.
+    assert Redactor(["Token horse-battery"]).text("no horse-battery") == "no ***"
+    assert Redactor(["Bearer\thorse-battery"]).text("no horse-battery") == "no ***"
 
 
 @pytest.mark.ac("AC-014-1")
