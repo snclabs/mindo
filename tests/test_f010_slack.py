@@ -1008,3 +1008,64 @@ async def test_wrong_clock_of_this_machine_does_not_send_twice(
         await sender.send_due()
 
     assert there.texts() == ["words"]
+
+
+@pytest.mark.docker
+async def test_files_that_were_refused_once_after_a_break_come_after_all(
+    store: Store, there: FakeSlack, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("a")
+    refused = (200, {}, {"ok": False, "error": "not_in_channel"})
+    there.answers["files.completeUploadExternal"] = [(503, {}, {}), refused]
+    await put(store, "words", files=[str(tmp_path / "a.txt")])
+
+    async with connected(there) as adapter:
+        sender = Sender(store, HIDING, lambda name: adapter)
+        for _ in range(3):
+            await sender.send_due()
+            await let_go(store)
+
+    assert there.texts() == ["words", ""]
+    assert (await outcome(store))[0][0] == "sent"
+
+
+@pytest.mark.docker
+async def test_files_whose_sharing_was_cut_off_and_then_had_to_wait_come_once(
+    store: Store, there: FakeSlack, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("a")
+    there.shows_no_files = True  # so that they are not found, though they are there
+    there.lose_answer_of = {"files.completeUploadExternal"}
+    await put(store, "words", files=[str(tmp_path / "a.txt")])
+
+    async with connected(there) as adapter:
+        sender = Sender(store, HIDING, lambda name: adapter)
+        await sender.send_due()
+        await let_go(store)
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        there.answers["files.completeUploadExternal"] = [(429, {"retry-after": "5"}, {})]
+        await sender.send_due()
+        assert clock() - started < 4  # it does not wait here, where others would wait too
+        await let_go(store)
+        await sender.send_due()
+
+    assert (await outcome(store))[0][0] == "sent"
+    assert len(there.uploads) == 1
+
+
+@pytest.mark.docker
+async def test_file_waits_while_the_place_for_uploads_is_out_of_order(
+    store: Store, there: FakeSlack, tmp_path: Path
+) -> None:
+    (tmp_path / "a.txt").write_text("a")
+    there.upload_answers = [(503, {}) for _ in range(10)]
+    await put(store, "words", files=[str(tmp_path / "a.txt")])
+
+    async with connected(there) as adapter:
+        sender = Sender(store, HIDING, lambda name: adapter)
+        for _ in range(11):
+            await sender.send_due()
+            await let_go(store)
+
+    assert (await outcome(store))[0][0] == "sent"
