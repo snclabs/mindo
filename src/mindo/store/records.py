@@ -1,0 +1,222 @@
+"""The connections to the database, and the record of what was done.
+
+Nothing gets into the record but through here: this is where the secrets are hidden in it.
+"""
+
+import asyncio
+import json
+import math
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+from mindo.redact import Redactor
+from mindo.store.problems import StoreError, Unsure, said
+
+_LONGEST_PAYLOAD = 1_000_000
+_LONGEST_WORD = 1_000
+_CONNECT_SECONDS = 10
+
+Row = AsyncIterator[psycopg.AsyncConnection]
+
+
+@dataclass(frozen=True)
+class Event:
+    """One entry in the record of a task. The order is that of the id."""
+
+    id: int
+    task_id: int
+    kind: str
+    actor: str
+    payload: Any
+    at: datetime
+
+
+@dataclass(frozen=True)
+class Audited:
+    """One entry that belongs to no task."""
+
+    id: int
+    kind: str
+    actor: str
+    subject: str | None
+    detail: Any
+    at: datetime
+
+
+def _text(text: str) -> str:
+    """The text as PostgreSQL can keep it: a zero character is shown as a sign for one, and
+    half a character pair as a question mark."""
+    return text.replace("\0", "␀").encode("utf-8", "replace").decode()
+
+
+def _plain(value: Any) -> Any:
+    """The value as JSON can hold it, whatever it is."""
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, str):
+        return _text(value)
+    if isinstance(value, bytes | bytearray):
+        return _text(value.decode("utf-8", "replace"))
+    if isinstance(value, Mapping):
+        return {_text(str(key)): _plain(item) for key, item in value.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        return [_plain(item) for item in value]
+    return _text(str(value))
+
+
+class Store:
+    """The database of mindo. open() it first; close() it at the end."""
+
+    def __init__(
+        self,
+        database_url: str,
+        redactor: Redactor,
+        *,
+        most_connections: int = 10,
+        wait_seconds: float = 30.0,
+    ) -> None:
+        self._url = database_url
+        self._redactor = redactor
+        self._wait = wait_seconds
+        self._pool = AsyncConnectionPool(
+            database_url,
+            min_size=1,
+            max_size=most_connections,
+            timeout=wait_seconds,
+            open=False,
+            configure=self._configure,
+            # One that was lost while it lay here is replaced before it is handed out.
+            check=AsyncConnectionPool.check_connection,
+            kwargs={"connect_timeout": _CONNECT_SECONDS},
+        )
+
+    @staticmethod
+    async def _configure(connection: psycopg.AsyncConnection) -> None:
+        await connection.execute("SET TIME ZONE 'UTC'")
+        await connection.commit()
+
+    async def open(self) -> None:
+        """Connect. Raises StoreError when the database cannot be reached in time."""
+        try:
+            # Once by hand: the pool keeps trying, and says only that it took too long.
+            async with await psycopg.AsyncConnection.connect(
+                self._url, connect_timeout=_CONNECT_SECONDS
+            ):
+                pass
+            await self._pool.open()
+            return
+        except psycopg.Error as error:
+            problem = StoreError(f"the database cannot be used: {said(error, self._redactor)}")
+        raise problem from None
+
+    async def close(self) -> None:
+        await self._pool.close()
+
+    @asynccontextmanager
+    async def transaction(self) -> Row:
+        """A connection, in a transaction that is kept at the end and undone on an error.
+
+        Raises StoreError for whatever is wrong with the database, and Unsure when nobody
+        can tell whether the end of the transaction was reached.
+        """
+        problem: StoreError
+        try:
+            async with self._pool.connection() as connection:
+                yield connection
+                try:
+                    await connection.commit()
+                    return
+                except psycopg.OperationalError as error:
+                    problem = Unsure(
+                        "the connection was lost while this was being written; it may have been"
+                        f" kept or not: {said(error, self._redactor)}"
+                    )
+        except PoolTimeout:
+            problem = StoreError(
+                f"no connection to the database was to be had within {self._wait:g} seconds"
+            )
+        except psycopg.Error as error:
+            problem = StoreError(f"the database refused: {said(error, self._redactor)}")
+        raise problem from None
+
+    def _word(self, text: str) -> str:
+        """A name or a kind: short, and without secrets."""
+        return _text(self._redactor.head(text, _LONGEST_WORD))
+
+    def _kept(self, value: Any) -> Jsonb:
+        """The value as it goes into the record: its secrets hidden, and then shortened if
+        there is far too much of it."""
+        shown = self._redactor.written(value, _LONGEST_PAYLOAD + 1)
+        if len(shown) > _LONGEST_PAYLOAD:
+            kept: Any = {"cut": _text(shown[:_LONGEST_PAYLOAD])}
+        else:
+            kept = _plain(self._redactor.data(value))
+        return Jsonb(kept, dumps=partial(json.dumps, allow_nan=False, ensure_ascii=False))
+
+    async def record(self, task_id: int, kind: str, actor: str, payload: Any) -> int:
+        """Add to the record of a task: what was asked, called, done, approved or reported,
+        and by whom. The time is that of the database. Gives the id of the entry."""
+        async with self.transaction() as connection:
+            return await self.record_in(connection, task_id, kind, actor, payload)
+
+    async def record_in(
+        self,
+        connection: psycopg.AsyncConnection,
+        task_id: int,
+        kind: str,
+        actor: str,
+        payload: Any,
+    ) -> int:
+        """The same in a transaction that does more, so that both are kept or neither."""
+        kept = await asyncio.to_thread(self._kept, payload)
+        found = await connection.execute(
+            "INSERT INTO task_events (task_id, kind, actor, payload) VALUES (%s, %s, %s, %s)"
+            " RETURNING id",
+            (task_id, self._word(kind), self._word(actor), kept),
+        )
+        (number,) = await found.fetchone() or (0,)
+        return int(number)
+
+    async def events(self, task_id: int, *, after: int = 0, most: int = 10_000) -> list[Event]:
+        """The record of a task from an entry on, in order."""
+        async with self.transaction() as connection:
+            found = await connection.execute(
+                "SELECT id, task_id, kind, actor, payload, at FROM task_events"
+                " WHERE task_id = %s AND id > %s ORDER BY id LIMIT %s",
+                (task_id, after, most),
+            )
+            return [Event(*row) for row in await found.fetchall()]
+
+    async def audit(
+        self, kind: str, actor: str, subject: str | None = None, detail: Any = None
+    ) -> int:
+        """Add an entry that belongs to no task."""
+        kept = await asyncio.to_thread(self._kept, detail)
+        about = None if subject is None else self._word(subject)
+        async with self.transaction() as connection:
+            found = await connection.execute(
+                "INSERT INTO audit_log (kind, actor, subject, detail) VALUES (%s, %s, %s, %s)"
+                " RETURNING id",
+                (self._word(kind), self._word(actor), about, kept),
+            )
+            (number,) = await found.fetchone() or (0,)
+            return int(number)
+
+    async def audited(self, *, after: int = 0, most: int = 10_000) -> list[Audited]:
+        async with self.transaction() as connection:
+            found = await connection.execute(
+                "SELECT id, kind, actor, subject, detail, at FROM audit_log WHERE id > %s"
+                " ORDER BY id LIMIT %s",
+                (after, most),
+            )
+            return [Audited(*row) for row in await found.fetchall()]
