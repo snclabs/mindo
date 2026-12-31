@@ -10,7 +10,16 @@ from urllib.parse import urlsplit
 from pydantic import AfterValidator, BeforeValidator, PlainValidator, ValidationInfo
 from pydantic_core import PydanticCustomError
 
+from mindo.redact import looks_like_a_key
+
 _REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# WIKI_API_KEY, apiKey, GITHUB_PAT; but not MONKEY, KEYWORDS, MAX_TOKENS or TOKENIZER.
+_SECRET_NAME = re.compile(
+    r"(?i:(?<![a-z])(?:key|pat|pass|pwd)(?![a-z])|token(?![a-z])|secret|passw|passphrase"
+    r"|credential)|(?<=[a-z])Key(?![a-z])"
+)
+_NAMED_SECRET = object()
+_PASSWORD_IN_ADDRESS = re.compile(r"://[^/@\s]*:[^/@\s]+@")
 _DURATION = re.compile(r"(\d{1,12})([smhdy])")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # A label of a host name: letters of any script, digits, "_" and, inside, "-".
@@ -56,6 +65,41 @@ def _resolve_secret(value: Any, info: ValidationInfo) -> Secret:
             {"variable": variable},
         )
     return Secret(variable, actual)
+
+
+def _looks_secret() -> PydanticCustomError:
+    return PydanticCustomError(
+        "secret_literal",
+        "looks like a secret; put it in an environment variable and write ${NAME} here",
+    )
+
+
+def _text_or_secret(value: Any, info: ValidationInfo) -> str | Secret:
+    """${NAME} for a secret, or text that is none, as it is."""
+    if isinstance(value, str) and "${" in value:
+        return _resolve_secret(value, info)
+    if value is _NAMED_SECRET:
+        raise _looks_secret()
+    if not isinstance(value, str):
+        raise PydanticCustomError("not_text", "must be text; put a number in quotes")
+    if looks_like_a_key(value) or _PASSWORD_IN_ADDRESS.search(value):
+        raise _looks_secret()
+    return value
+
+
+def _named_secrets_marked(given: Any) -> Any:
+    """Where the name of a variable says that it holds a secret, no other text will do. It is
+    marked here and refused as the value it is, so that the problem is told at its line."""
+    if not isinstance(given, dict):
+        return given
+    return {
+        name: _NAMED_SECRET
+        if isinstance(name, str)
+        and _SECRET_NAME.search(name)
+        and not (isinstance(value, str) and "${" in value)
+        else value
+        for name, value in given.items()
+    }
 
 
 def duration_seconds(value: Any) -> int:
@@ -121,6 +165,10 @@ def _host_name(value: str) -> str:
 
 
 SecretValue = Annotated[Secret, PlainValidator(_resolve_secret)]
+Environment = Annotated[
+    dict[str, Annotated[str | Secret, PlainValidator(_text_or_secret)]],
+    BeforeValidator(_named_secrets_marked),
+]
 Duration = Annotated[timedelta, BeforeValidator(_parse_duration)]
 
 

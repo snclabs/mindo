@@ -272,7 +272,19 @@ SECRET_PLACES = [
     ("database_url", "database_url: ${DB_URL}", "database_url: postgresql://u:literal-1@db/x"),
     ("llm[main].token", "token: ${LLM_TOKEN}", "token: literal-1"),
     ("mcp_servers[wiki].token", "token: ${WIKI_TOKEN}", "token: literal-1"),
-    ("mcp_servers[wiki].env[line 12]", "EXTRA: ${WIKI_EXTRA}", "EXTRA: literal-1"),
+    (
+        "mcp_servers[wiki].env[line 12]",
+        "EXTRA: ${WIKI_EXTRA}",
+        "EXTRA: ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jliteral-1",
+    ),
+    (
+        "mcp_servers[wiki].env[line 12]",
+        "EXTRA: ${WIKI_EXTRA}",
+        "EXTRA: postgresql://wiki:literal-1@db/wiki",
+    ),
+    ("mcp_servers[wiki].env[line 12]", "EXTRA: ${WIKI_EXTRA}", "WIKI_PASSWORD: literal-1"),
+    ("mcp_servers[wiki].env[line 12]", "EXTRA: ${WIKI_EXTRA}", "apiKey: literal-1"),
+    ("mcp_servers[wiki].env[line 12]", "EXTRA: ${WIKI_EXTRA}", "EXTRA: x-${WIKI_EXTRA}-literal-1"),
     ("apis[orders].auth.token", "token: ${ORDERS_TOKEN}", "token: literal-1"),
     ("messengers[work].bot_token", "bot_token: ${SLACK_BOT}", "bot_token: literal-1"),
     ("messengers[work].app_token", "app_token: ${SLACK_APP}", "app_token: literal-1"),
@@ -1016,10 +1028,10 @@ def test_a_character_written_as_two_escapes_is_one_character(tmp_path: Path) -> 
 # YAML reads as "key: value". The key is a piece of the secret.
 PIECES_READ_AS_KEYS = [
     (EXECUTOR_LINES, "  - {name: office-pc, token: zq9,kx7: ab}\n"),
-    (ENV_LINES, "    env: {EXTRA: Zq9,Kx7: ab}\n"),
+    (ENV_LINES, "    env: {WIKI_SECRET: Zq9,Kx7: ab}\n"),
     (AUTH_LINES, "    auth: {type: basic, username: mindo, password: Zq9,kx7: ab}\n"),
     (LLM_LINES, LLM_LINES.replace("${LLM_TOKEN}", "zq9\n    kx7: ab")),
-    (ENV_LINES, "    env:\n      EXTRA: zq9\n      kx7: ab\n"),
+    (ENV_LINES, "    env:\n      WIKI_SECRET: zq9\n      kx7: ab\n"),
     ("database_url: ${DB_URL}\n", "database_url: zq9\nkx7: ab\n"),
     ("    app_token: ${SLACK_APP}\n", '    app_token:" Zq9: Kx7\n'),
     ("    token: ${SHOP_TOKEN}\n", "    token:Zq9: Kx7\n"),
@@ -2082,3 +2094,33 @@ def test_ac_001_2_item_named_with_several_words_twice_is_reported_by_position(
 
     assert any(e.startswith(f"{where}: is used by more than one item") for e in found), found
     assert all("Two Words" not in entry for entry in found)
+
+
+@pytest.mark.ac("AC-001-3")
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/home/worker1/project2a/docs",
+        "https://wiki.example.com/api/v2",
+        "8080 or so",
+        "Asia/Seoul",
+        "ap-northeast-2",
+        "claude-sonnet-5-5",
+        "my-team-wiki-space-2031",
+        "2031-01-31T10:00:00Z or later",
+        "books, films and more",
+    ],
+)
+def test_ac_001_3_what_is_no_secret_can_be_written_for_a_server_as_it_is(
+    tmp_path: Path, value: str
+) -> None:
+    line = "      EXTRA: ${WIKI_EXTRA}\n"
+    text = VALID.replace(line, line + f"      MONKEY: {value}\n")
+
+    config = load_config(write(tmp_path, text), env=ENV)
+
+    given = config.mcp_servers[0].env
+    assert given["MONKEY"] == value
+    # Only what comes from the environment of mindo is a secret, and is hidden.
+    assert ENV["WIKI_EXTRA"] in config.secret_values()
+    assert value not in config.secret_values()

@@ -16,6 +16,7 @@ from pydantic import (
 
 from mindo.config.values import (
     Duration,
+    Environment,
     HostName,
     ItemName,
     Repository,
@@ -76,7 +77,8 @@ class McpServer(Strict):
     url: WebAddress | None = None
     command: list[str] | None = None
     token: SecretValue | None = None
-    env: dict[str, SecretValue] = Field(default_factory=dict)
+    # Not in the repr: what stands here as it is may be a secret that nothing gave away.
+    env: Environment = Field(default_factory=dict, repr=False)
     default_class: ActionClass = "approval"
     tools: dict[str, ActionSetting] = Field(default_factory=dict)
 

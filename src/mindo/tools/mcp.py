@@ -33,6 +33,7 @@ from referencing import Registry as SchemaRegistry
 from referencing.jsonschema import DRAFT202012
 
 from mindo import __version__
+from mindo.config import Secret
 from mindo.config.model import ActionClass, McpServer
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
@@ -136,7 +137,10 @@ async def _local(server: McpServer, redactor: Redactor) -> AsyncIterator[Any]:
     secrets of everything else are.
     """
     command = server.command or [""]
-    environment = {name: value.reveal() for name, value in server.env.items()}
+    environment = {
+        name: value.reveal() if isinstance(value, Secret) else value
+        for name, value in server.env.items()
+    }
     run = StdioServerParameters(command=command[0], args=command[1:], env=environment)
     read_end, write_end = os.pipe()
     errors = os.fdopen(write_end, "w")
@@ -364,7 +368,7 @@ class _Link:
         # where the registry does not know of it. And what the registry knows is hidden in
         # what is shortened here: past a cut, a secret may not be recognised any more.
         known = [server.token, *server.env.values()]
-        own = Redactor([secret.reveal() for secret in known if secret is not None])
+        own = Redactor([value.reveal() for value in known if isinstance(value, Secret)])
         self.redactor = owner.registry.redactor.also(own)
 
     def begin(self) -> asyncio.Task[None]:

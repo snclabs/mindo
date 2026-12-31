@@ -1704,3 +1704,15 @@ async def test_ac_003_1_token_with_a_line_end_after_it_is_sent_without_it() -> N
         server = McpServer.model_validate(written, context={"env": {"K": f"{KEY}\n"}})
         async with running(server) as (connections, _):
             assert connections.status()["wiki"].state == "connected"
+
+
+@pytest.mark.ac("AC-003-1")
+async def test_ac_003_1_plain_value_for_a_server_reaches_it_and_stays_readable() -> None:
+    server = local(env={"WIKI_ROOT": "/srv/wiki2b/pages", "WIKI_KEY": "${WIKI_KEY}"})
+    async with running(server, registry=Registry(Redactor([]))) as (_, registry):
+        told = json.loads(await content_of(registry, "mcp.wiki.environment"))
+        path = await content_of(registry, "mcp.wiki.echo", value="/srv/wiki2b/pages/a.md")
+
+        assert told["structured"]["variables"]["WIKI_ROOT"] == "/srv/wiki2b/pages"
+        assert told["structured"]["variables"]["WIKI_KEY"] == "***"
+        assert path == "/srv/wiki2b/pages/a.md"

@@ -29,6 +29,8 @@ MASK = "***"
 _SHORTEST_PART = 8
 # From this oddness on, a piece of that length is taken for one of a key: see _oddness().
 _ODD_AS_A_KEY = 2
+_SHORTEST_KEY = 20
+_NOT_IN_A_KEY = re.compile(r"[^A-Za-z0-9_+.=-]+")
 # Next to the mark that something was left out, this much of a secret is enough.
 _SHORTEST_AT_A_MARK = 4
 # What was left may be in quotes: 'like th'... 20 more characters. The one character is
@@ -322,6 +324,14 @@ def _like_a_key(text: str) -> Iterator[str]:
     for at in range(len(text) - _SHORTEST_PART + 1):
         if so_far[at + _SHORTEST_PART - 1] - so_far[at] >= _ODD_AS_A_KEY:
             yield text[at : at + _SHORTEST_PART]
+
+
+def looks_like_a_key(text: str) -> bool:
+    """Whether the text holds something that looks like a key or a token."""
+    return any(
+        len(word) >= _SHORTEST_KEY and 2 * len(list(_like_a_key(word))) > len(word) - _SHORTEST_PART
+        for word in _NOT_IN_A_KEY.split(text)
+    )
 
 
 def _cut_forms(part: str) -> set[str]:
