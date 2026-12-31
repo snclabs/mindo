@@ -38,6 +38,9 @@ _MARKUP = {
     chr(0x2028): "\\u2028",
     chr(0x2029): "\\u2029",
 }
+# "Token 9944b0...": what a header holds where a key goes with the name of its scheme.
+_WITH_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,19} +(\S+)")
+_EXCERPT = re.compile(r"input_value=.*, input_type=")
 _ARMOR = "-----"
 _URL_SAFE = str.maketrans("+/", "-_")
 # One base64 character, and the padding, however they are written.
@@ -220,6 +223,8 @@ def _parts(secret: str) -> set[str]:
     # The first and the last line of a key file are the same in every key file.
     inside = {line for line in lines if not (line.startswith(_ARMOR) and line.endswith(_ARMOR))}
     inside.update(_address_parts(whole))
+    if with_scheme := _WITH_SCHEME.fullmatch(whole):
+        inside.add(with_scheme.group(1))
     return {secret, whole} | {part for part in inside if len(part) >= _SHORTEST_PART}
 
 
@@ -282,6 +287,18 @@ def _masked(text: str, places: list[tuple[int, int]]) -> str:
         done = end
     shown.append(text[done:])
     return "".join(shown)
+
+
+def without_excerpts(text: str) -> str:
+    """The text without the values that a validation error of pydantic shows in it.
+
+    It shows a long value with the middle left out. A secret that was cut so is not
+    recognised any more, and more than half of it can be left. So this goes before a
+    redactor, wherever the words of an error that somebody else has made are passed on.
+    """
+    if "input_value=" not in text:
+        return text
+    return _EXCERPT.sub("input_value=(not shown), input_type=", text)
 
 
 def _as_key(key: Any) -> str:

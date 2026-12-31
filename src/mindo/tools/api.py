@@ -130,6 +130,7 @@ def _resolved(
     depth: int = 0,
     inside: tuple[str, ...] = (),
     turned: bool = False,
+    names: bool = False,
 ) -> Any:
     """The schema with what it points to written in its place.
 
@@ -139,7 +140,8 @@ def _resolved(
 
     Where "anything" would not add to what is accepted but turn the rules around (under
     "not", "exactly one of" and "if"), there are no rules left to give: left[0] is put
-    below zero, which the caller takes for "none of these rules".
+    below zero, which the caller takes for "none of these rules". names says that the
+    keys here are names of properties, whatever they are called, and no words of a schema.
     """
     left[0] -= 1
     if left[0] < 0:
@@ -150,8 +152,19 @@ def _resolved(
         return schema
     pointer = schema.get("$ref")
     if not isinstance(pointer, str):
+        turns: tuple[str, ...] = () if names else _TURNS_AROUND
+        if "maxContains" in schema and not names:
+            turns += ("contains",)  # "at most so many of these"
         return {
-            key: _resolved(value, document, left, depth + 1, inside, turned or key in _TURNS_AROUND)
+            key: _resolved(
+                value,
+                document,
+                left,
+                depth + 1,
+                inside,
+                turned or key in turns,
+                key in _RULES_BY_NAME and not names,
+            )
             for key, value in schema.items()
         }
     target = None

@@ -27,6 +27,7 @@ from urllib.parse import quote, quote_plus
 from xml.sax.saxutils import escape, quoteattr
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from mindo.config import load_config
 from mindo.config.model import Strict
@@ -482,6 +483,56 @@ def test_ac_014_1_log_lines_hide_secrets(log: tuple[logging.Logger, io.StringIO]
     assert shown.count(MASK) == 5
     assert "RuntimeError: refused ***" in shown
     assert "INFO mindo.test.redact calling with *** and {'token': '***'}" in shown
+
+
+LONG = "ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jg0SaQeUi"
+
+
+def pieces_in(text: str, secret: str = LONG, size: int = 8) -> list[str]:
+    """The stretches of the secret, this long, that can be read in the text."""
+    stretches = (secret[at : at + size] for at in range(len(secret) - size + 1))
+    return [stretch for stretch in stretches if stretch in text]
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_part_of_a_value_that_an_error_shows_is_not_logged(
+    log: tuple[logging.Logger, io.StringIO],
+) -> None:
+    # A validation error shows the value it is about with its middle left out. What is
+    # left of a secret in it is not recognised any more.
+    logger, out = log
+    numbers = TypeAdapter(list[int])
+    said = f"DEBUG connecting to https://wiki.example.com/api, as before, with key {LONG}"
+    with pytest.raises(ValidationError) as error:
+        numbers.validate_python([said, f"{LONG}, input_type=str, {LONG} and more of the same"])
+    assert pieces_in(str(error.value))  # it does show parts of it
+
+    logger.error("it does not fit: %s", error.value)
+    logger.error("it does not fit", exc_info=error.value)
+
+    shown = out.getvalue()
+    assert pieces_in(shown) == []
+    assert "Input should be a valid integer" in shown
+    assert "input_type=str" in shown
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("scheme", ["Token", "Bearer", "ApiKey", "SSWS", "token"])
+def test_ac_014_1_key_written_with_its_scheme_is_a_secret_without_it_too(scheme: str) -> None:
+    # Such a header can only be given as one secret: "Token 9944...".
+    redactor = Redactor([f"{scheme} {LONG}"])
+
+    assert redactor.text(f"The key {LONG} is not valid.") == "The key *** is not valid."
+    assert redactor.text(f"sent {scheme} {LONG} twice") == "sent *** twice"
+    assert redactor.text(f"the {scheme} is not valid") == f"the {scheme} is not valid"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_words_of_a_pass_phrase_stay_readable() -> None:
+    redactor = Redactor(["correct horsepower battery staple", "Zq9Kx7Lm2Pw4 orders"])
+
+    ordinary = "horsepower and a battery for two orders"
+    assert redactor.text(ordinary) == ordinary
 
 
 @pytest.mark.ac("AC-014-1")

@@ -10,6 +10,7 @@ from typing import Any, cast
 from urllib.parse import quote
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from mindo.config.model import ActionClass, Api, McpServer
 from mindo.llm import ToolSpec
@@ -812,6 +813,22 @@ async def test_ac_014_1_secret_in_data_is_hidden_before_the_data_is_written(came
         "body": "<p>denied: ***</p>",
         "***": ["***", {"more": ["***"]}],
     }
+
+
+@pytest.mark.ac("AC-014-1")
+async def test_ac_014_1_part_of_a_value_that_an_error_shows_does_not_reach_the_llm() -> None:
+    # A validation error shows the value with its middle left out: parts of a secret.
+    secret = "ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jg0SaQeUi"  # noqa: S105
+    with pytest.raises(ValidationError) as error:
+        TypeAdapter(int).validate_python(f"an answer that repeats the key it was sent: {secret}")
+    registry = Registry(Redactor([secret]))
+    registry.add(tool("call_out", "read", Recorder(error.value)))
+
+    outcome = await registry.call("call_out", {})
+
+    assert outcome.status == "failed"
+    assert "Input should be a valid integer" in outcome.content
+    assert not any(secret[at : at + 8] in outcome.content for at in range(len(secret) - 7))
 
 
 @pytest.mark.ac("AC-014-1")

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mindo.llm.base import ToolSpec
-from mindo.redact import Redactor
+from mindo.redact import Redactor, without_excerpts
 from mindo.tools.base import Outcome, Tool
 from mindo.tools.policy import as_written, decide, describe, fingerprint
 
@@ -73,7 +73,7 @@ class Registry:
 
     def _failure(self, error: BaseException, redactor: Redactor) -> str:
         try:
-            return self._shown(f"{type(error).__name__}: {error}", redactor)
+            return self._shown(f"{type(error).__name__}: {without_excerpts(str(error))}", redactor)
         except Exception:
             return type(error).__name__  # an error that cannot even be printed
 

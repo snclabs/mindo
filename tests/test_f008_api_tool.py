@@ -1252,6 +1252,19 @@ paths:
               properties:
                 count: {type: integer}
                 far: {$ref: 'other.yaml#/components/schemas/Card'}
+                not: {$ref: 'other.yaml#/components/schemas/Card'}
+  /at-most:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                rows:
+                  type: array
+                  contains: {$ref: 'other.yaml#/components/schemas/Card'}
+                  maxContains: 1
 """
 
 
@@ -1272,10 +1285,11 @@ def test_ac_004_1_pointer_that_cannot_be_followed_never_turns_rules_around(
     assert bodies["api.orders.POST /if"] == {}
     assert bodies["api.orders.POST /any-of"] == {
         "type": "object",
-        "properties": {"count": {"type": "integer"}, "far": {}},
+        "properties": {"count": {"type": "integer"}, "far": {}, "not": {}},
     }
+    assert bodies["api.orders.POST /at-most"] == {}
     for tool in tools:
-        call = ToolCall("c", tool.spec.name, '{"body": {"count": 1}}')
+        call = ToolCall("c", tool.spec.name, '{"body": {"count": 1, "rows": [1, 2, 3]}}')
         reply = Reply(Message("assistant", "", (call,)), "tool_calls")
         assert check_calls(reply, [tool.spec])[0].problem is None, tool.spec.name
 
@@ -1406,6 +1420,33 @@ async def test_ac_014_1_key_is_hidden_where_it_stands_without_the_word_before_it
     outcome = await registry.call("api.orders.GET /page", {})
 
     assert json.loads(outcome.content) == {"status": 401, "body": "the key *** is not valid"}
+
+
+@pytest.mark.ac("AC-014-1")
+@pytest.mark.parametrize("scheme", ["Token", "ApiKey", "Bearer"])
+async def test_ac_014_1_key_in_a_header_of_its_own_is_hidden_without_its_scheme(
+    scheme: str,
+) -> None:
+    # "Authorization: Token 9944..." has to be registered as one secret, scheme and all.
+    api = Api.model_validate(
+        {
+            "name": "orders",
+            "base_url": f"https://{HOST}",
+            "auth": {"type": "header", "header": "Authorization", "value": "${ORDERS_KEY}"},
+            "endpoints": [{"method": "GET", "path": "/page"}],
+            "default_class": "read",
+        },
+        context={"env": {"ORDERS_KEY": f"{scheme} {KEY}"}},
+    )
+    fake = RecordingApi(page=f"Invalid key {KEY}.".encode(), page_kind="text/plain")
+    registry = Registry(Redactor([]))
+    for tool in api_tools(api, transport=fake.transport()):
+        registry.add(tool)
+
+    outcome = await registry.call("api.orders.GET /page", {})
+
+    assert fake.seen[0].headers["authorization"] == f"{scheme} {KEY}"
+    assert json.loads(outcome.content)["body"] == "Invalid key ***."
 
 
 @pytest.mark.ac("AC-004-1")
