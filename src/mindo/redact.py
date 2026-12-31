@@ -14,6 +14,7 @@ escaped form.
 """
 
 import base64
+import html
 import itertools
 import json
 import re
@@ -30,8 +31,11 @@ _SHORTEST_PART = 8
 _ODD_AS_A_KEY = 2
 # Next to the mark that something was left out, this much of a secret is enough.
 _SHORTEST_AT_A_MARK = 4
-# What was left may be in quotes: 'like th'... 20 more characters.
-_MARK = re.compile(r"['\"]?[\[(<]?(?:\.{3,}|…)[\])>]?")
+# What was left may be in quotes: 'like th'... 20 more characters. The one character is
+# also found as JSON and as Python's bytes write it.
+_MARK = re.compile(
+    r"['\"]? ?[\[(<]?(?:\.{3,}|…|\\u2026|\\xe2\\{1,8}x80\\{1,8}xa6)[\])>]? ?",
+)
 _DEEPEST = 100
 _TOO_DEEP = "(nested too deeply to show)"
 _UNSHOWN = "(a value that cannot be shown)"
@@ -322,13 +326,13 @@ def _like_a_key(text: str) -> Iterator[str]:
 
 def _cut_forms(part: str) -> set[str]:
     """The part as those write it who show a value shortened: as Python does, as JSON, or as
-    it stands in an address.
+    it stands in a page or in an address.
 
     The backslashes are left out, and are not looked at in the text either: each writer
     that puts one inside the other adds some, and not always the same ones.
     """
     data = _as_bytes(part)
-    forms = {part, repr(part)[1:-1], repr(data)[2:-1], *_json_forms(part)}
+    forms = {part, repr(part)[1:-1], repr(data)[2:-1], html.escape(part), *_json_forms(part)}
     forms |= {quote(data), quote(data, safe=""), quote_plus(data)}
     return {form.replace("\\", "") for form in forms}
 
@@ -392,7 +396,8 @@ class _Pieces:
                 if stands_at is None:
                     stands_at = [i for i, char in enumerate(text) if char != "\\"]
                 begins, ends = stands_at[at], stands_at[at + len(form) - 1] + 1
-                if ends - begins <= self.longest:
+                # Not without a backslash in it: that is no form that someone has escaped.
+                if len(form) < ends - begins <= self.longest:
                     if begins > end:
                         if end:
                             yield start, end

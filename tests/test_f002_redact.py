@@ -575,6 +575,7 @@ CUT_WITH_A_MARK: dict[str, Callable[[str], str]] = {
     "JSON in JSON in an error": lambda key: shown_by_an_error(
         json.dumps({"key": json.dumps([key, "and more of the same after it"])})
     ),
+    "error on a page": lambda key: html.escape(shown_by_an_error({"api_key": key})),
     "bytes in an error": lambda key: shown_by_an_error(f"sent the bytes {key.encode()!r}"),
     "repr": lambda key: reprlib.repr({"key": key}),
     "by a console": lambda key: f"key {key[:20]!r}... {len(key) - 20} more characters",
@@ -610,8 +611,9 @@ def test_ac_014_1_what_is_left_of_a_secret_that_someone_has_cut_is_masked(
         written.append(quote(key, safe=""))
     if cut == "base64":
         written.append(base64.b64encode(key.encode()).decode())
+    can_be_read = html.unescape(shown)
     for form in written:  # however often it is escaped, it can be read all the same
-        assert pieces_in(re.sub(r"[\s\\]", "", shown), re.sub(r"[\s\\]", "", form), 6) == []
+        assert pieces_in(re.sub(r"[\s\\]", "", can_be_read), re.sub(r"[\s\\]", "", form), 6) == []
     assert redactor.head(said, len(said)) == shown
 
 
@@ -654,8 +656,29 @@ def test_ac_014_1_next_to_the_mark_of_a_cut_four_characters_are_enough() -> None
     assert redactor.text("key corr... refused") == "key ***... refused"
     assert redactor.text("key cor... refused") == "key cor... refused"
     assert redactor.text("key ...aple refused") == "key ...*** refused"
+    for mark in (" ...", "… ", "\\u2026", "\\xe2\\x80\\xa6", " [...] ", "'... "):
+        assert redactor.text(f"key corr{mark}aple refused") == f"key ***{mark}*** refused"
     # Only the beginning before it and the end behind it: the rest are words.
     assert redactor.text("a battery... or a ...horse") == "a battery... or a ...horse"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_secret_that_was_escaped_several_times_over_is_masked() -> None:
+    words = 'it\'s-"ok"-don\'t-"stop"'
+    redactor = Redactor([words])
+    written = words
+    for _ in range(3):
+        written = json.dumps(written)
+        assert redactor.text(f"got {written}!").replace("\\", "").strip('got "!') == "***"
+
+
+@pytest.mark.ac("AC-014-1")
+def test_ac_014_1_backslash_far_away_does_not_change_what_is_masked() -> None:
+    redactor = Redactor(["DOMAIN\\svc-user"])
+    text = "by DOMAINsvc-user" + " and more" * 500 + " in C:\\temp"
+
+    assert redactor.text(text) == text
+    assert redactor.head(text, 30) == text[:30]
 
 
 @pytest.mark.ac("AC-014-1")
