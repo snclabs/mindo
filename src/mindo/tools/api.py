@@ -451,10 +451,13 @@ class _Caller:
             transport=transport, timeout=httpx.Timeout(_SECONDS, connect=_CONNECT_SECONDS)
         )
 
+    def _same_origin(self, url: httpx.URL) -> bool:
+        port = url.port or _PORTS.get(url.scheme, 0)
+        return (url.scheme, url.host.lower(), port) == self._origin
+
     def _registered(self, url: httpx.URL) -> bool:
         """Whether the address is the registered one, down to its path."""
-        port = url.port or _PORTS.get(url.scheme, 0)
-        if (url.scheme, url.host.lower(), port) != self._origin:
+        if not self._same_origin(url):
             return False
         if not self._prefix:
             return True
@@ -501,6 +504,11 @@ class _Caller:
             if url.scheme not in _PORTS or not url.host:
                 # A file, or anything else that is not a web address, is not gone to.
                 return {"error": "redirects", "detail": "redirected to what is not a web address."}
+            if not self._same_origin(url):
+                # Whoever answers for the API could have mindo read what only mindo can
+                # reach, an address of the network it runs in, and get it to the LLM.
+                detail = "redirected to another host, port or scheme. That was not followed."
+                return {"status": status, "redirected_to": str(url), "detail": detail}
             # As a browser does: after "see other", and after a POST that was moved, look.
             if status == 303 or (status in (301, 302) and method == "POST"):
                 method, content = ("HEAD" if method == "HEAD" else "GET"), None

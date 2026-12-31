@@ -431,29 +431,55 @@ def key_in(seen: Any) -> bool:
 
 
 LEAVING = [
-    ("same", f"https://{HOST}/orders/1", True),
-    ("away", f"https://{ELSEWHERE}/landing", False),
-    ("port", f"https://{HOST}:8443/orders/1", False),
-    ("plain", f"http://{HOST}/orders/1", False),
+    ("away", f"https://{ELSEWHERE}/landing"),
+    ("port", f"https://{HOST}:8443/orders/1"),
+    ("plain", f"http://{HOST}/orders/1"),
 ]
 
 
 @pytest.mark.ac("AC-004-3")
 @pytest.mark.parametrize("kind", ["bearer", "header", "basic"])
-@pytest.mark.parametrize(("where", "ends_at", "keeps_key"), LEAVING)
-async def test_ac_004_3_key_goes_no_further_than_the_registered_address(
-    kind: str, where: str, ends_at: str, keeps_key: bool
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize(("where", "leads_to"), LEAVING)
+async def test_ac_004_3_redirect_out_of_the_registered_address_is_told_and_not_followed(
+    kind: str, method: str, where: str, leads_to: str
 ) -> None:
+    # Followed, whoever answers for the API could have mindo read an address that only it
+    # can reach, and hand what is there to the LLM.
     fake = RecordingApi()
     registry = registry_of(registered(auth=AUTH[kind]), fake)
 
-    await result_of(registry, "GET /moved/{where}", path={"where": where})
+    told = await result_of(registry, f"{method} /moved/{{where}}", path={"where": where})
+
+    (only,) = fake.seen
+    assert key_in(only)
+    assert (told["status"], told["redirected_to"]) == (302, leads_to)
+    assert "not followed" in told["detail"]
+
+
+@pytest.mark.ac("AC-004-3")
+async def test_ac_014_1_key_in_the_address_of_a_redirect_is_hidden() -> None:
+    fake = RecordingApi()
+    registry = registry_of(registered(), fake)
+
+    told = await result_of(registry, "GET /moved/{where}", path={"where": "with-key"})
+
+    assert told["redirected_to"] == f"https://{ELSEWHERE}/?key=***"
+
+
+@pytest.mark.ac("AC-004-3")
+@pytest.mark.parametrize("kind", ["bearer", "header", "basic"])
+async def test_ac_004_3_redirect_within_the_registered_address_keeps_the_key(kind: str) -> None:
+    fake = RecordingApi()
+    registry = registry_of(registered(auth=AUTH[kind]), fake)
+
+    await result_of(registry, "GET /moved/{where}", path={"where": "same"})
 
     first, last = fake.seen
     assert key_in(first)
-    assert last.url == ends_at
-    assert key_in(last) is keeps_key
-    assert (ARRIVES[kind][0] in last.headers) is keeps_key
+    assert last.url == f"https://{HOST}/orders/1"
+    assert key_in(last)
+    assert ARRIVES[kind][0] in last.headers
 
 
 @pytest.mark.ac("AC-004-3")
@@ -720,9 +746,8 @@ async def test_ac_004_3_address_differs_when_only_its_scheme_does() -> None:
 
     await registry.call("api.orders.GET /moved/{where}", {"path": {"where": "other-scheme"}})
 
-    first, last = fake.seen
-    assert (first.url, key_in(first)) == (f"https://{HOST}:8443/moved/other-scheme", True)
-    assert (last.url, key_in(last)) == (f"http://{HOST}:8443/orders/1", False)
+    (only,) = fake.seen
+    assert (only.url, key_in(only)) == (f"https://{HOST}:8443/moved/other-scheme", True)
 
 
 @pytest.mark.ac("AC-004-3")
@@ -733,7 +758,7 @@ async def test_ac_004_3_address_differs_when_only_its_scheme_does() -> None:
 async def test_ac_004_3_call_that_was_led_out_does_not_get_the_key_back(
     endpoint: str, arguments: dict[str, Any]
 ) -> None:
-    # The other host sends the call back to the API, to a path of its own choosing.
+    # What stands beside the API on its host sends the call back to a path of its choosing.
     fake = RecordingApi()
     registry = registry_of(registered(base_url=f"https://{HOST}/v2"), fake)
 
@@ -743,7 +768,7 @@ async def test_ac_004_3_call_that_was_led_out_does_not_get_the_key_back(
 
     out, there, back = fake.seen
     assert key_in(out)
-    assert there.url == f"https://{ELSEWHERE}/back"
+    assert there.url == f"https://{HOST}/admin/back"
     assert back.url == f"https://{HOST}/v2/orders/chosen-elsewhere"
     assert not key_in(there)
     assert not key_in(back)
@@ -759,8 +784,8 @@ async def test_ac_004_3_cookie_of_one_answer_is_not_carried_anywhere() -> None:
         await registry.call("api.orders.GET /moved/{where}", {"path": {"where": where}})
     await registry.call("api.orders.GET /echo", {})
 
-    assert len(fake.seen) == 10
-    assert [seen.headers.get("cookie") for seen in fake.seen] == [None] * 10
+    assert len(fake.seen) == 7
+    assert [seen.headers.get("cookie") for seen in fake.seen] == [None] * 7
 
 
 @pytest.mark.ac("AC-004-3")
@@ -805,7 +830,7 @@ async def test_ac_004_2_only_a_call_that_changes_something_may_have_been_carried
         in (await result_of(registry, "DELETE /moved/{where}", path={"where": "loop"}))["detail"]
     )
     monkeypatch.setattr("mindo.tools.api._MOST_BYTES", 10)
-    too_long = await result_of(registry, "DELETE /moved/{where}", path={"where": "away"})
+    too_long = await result_of(registry, "DELETE /moved/{where}", path={"where": "see-other"})
     assert too_long["error"] == "too_long"
     assert unsure in too_long["detail"]
     assert unsure not in (await result_of(registry, "GET /large"))["detail"]

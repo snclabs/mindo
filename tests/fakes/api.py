@@ -45,14 +45,14 @@ class RecordingApi:
         )
         url = request.url
         if (url.scheme, url.host, url.port) != (self.scheme, HOST, self.port):
-            if url.path == "/back":
-                # Sends the call back in, to a path that this other host has chosen.
-                return httpx.Response(307, headers={"Location": self.back_to})
             return httpx.Response(200, json={"reached": str(url)})
         return self._answer(request, url.path.removeprefix("/v2"))
 
     def _answer(self, request: httpx.Request, path: str) -> httpx.Response:
         method = request.method
+        if path == "/admin/back":
+            # Sends the call back in, to a path that is chosen out here.
+            return httpx.Response(307, headers={"Location": self.back_to})
         if path.startswith("/moved/"):
             return self._moved(request, path.removeprefix("/moved/"))
         if path == "/orders" and method == "POST":
@@ -124,7 +124,11 @@ class RecordingApi:
             "twice-escaped": (302, f"{prefix}/%252e%252e%252fadmin/keys"),
             "semicolon": (302, f"{prefix}/..;/admin/keys"),
             "backslash": (302, f"{prefix}/..%5cadmin%5ckeys"),
-            "back": (302, f"https://{ELSEWHERE}/back"),
+            "back": (302, "/admin/back"),
+            "with-key": (
+                302,
+                f"https://{ELSEWHERE}/?key={request.headers.get('authorization', '')[7:]}",
+            ),
             "loop": (302, f"{prefix}/moved/loop"),
             "see-other": (303, f"{prefix}/orders/1"),
             "kept": (307, f"{prefix}/orders"),
