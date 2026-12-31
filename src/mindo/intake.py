@@ -57,25 +57,44 @@ class Intake:
         an event can get lost while everything looks well, and is found here.
         """
         begun = adapter.now()
+        # Where it begins is written down before anything is read: should that fail, what is
+        # written from here on is missed all the same.
+        async with self._store.transaction() as connection:
+            await connection.execute(
+                "INSERT INTO cursors AS r (conversation_id, last_good_at, watched_from)"
+                " SELECT id, %(now)s, %(now)s FROM conversations"
+                " WHERE messenger = %(messenger)s AND watch AND kind <> 'dm'"
+                " ON CONFLICT (conversation_id, thread_ref) DO UPDATE"
+                " SET last_good_at = EXCLUDED.last_good_at, watched_from = EXCLUDED.watched_from"
+                " WHERE r.last_good_at IS NULL",
+                {"now": begun, "messenger": messenger},
+            )
+            await connection.execute(
+                "INSERT INTO connections AS c (messenger, status, last_good_at)"
+                " VALUES (%s, 'connected', %s) ON CONFLICT (messenger) DO UPDATE"
+                " SET last_good_at = EXCLUDED.last_good_at WHERE c.last_good_at IS NULL",
+                (messenger, begun),
+            )
         everything = await self._find_direct(messenger, adapter)
         async with self._store.transaction() as connection:
             found = await connection.execute(
-                "SELECT c.id, coalesce(c.external_id, c.screen_name), coalesce(r.last_good_at,"
-                # One between a person and mindo that is new may have begun while nobody
-                # looked. Any other is watched from now on, and its past is not.
-                " CASE WHEN c.kind = 'dm' THEN m.last_good_at END)"
+                # A conversation between a person and mindo that is new may have begun while
+                # nobody looked: since everything was read last.
+                "SELECT c.id, coalesce(c.external_id, c.screen_name),"
+                " coalesce(r.last_good_at, m.last_good_at), r.watched_from"
                 " FROM conversations c LEFT JOIN connections m USING (messenger)"
                 " LEFT JOIN cursors r ON r.conversation_id = c.id AND r.thread_ref = ''"
                 " WHERE c.messenger = %s AND c.watch ORDER BY c.id",
                 (messenger,),
             )
             watched = await found.fetchall()
-        for number, conversation, last_good in watched:
-            if last_good is not None:
-                since = min(last_good, begun) - _OVERLAP
-                if not await self._fetch(messenger, adapter, number, conversation, since, begun):
-                    everything = False
-                    continue
+        for number, conversation, last_good, watched_from in watched:
+            since = min(last_good, begun) - _OVERLAP
+            if watched_from is not None:
+                since = max(since, min(watched_from, begun))
+            if not await self._fetch(messenger, adapter, number, conversation, since, begun):
+                everything = False
+                continue
             async with self._store.transaction() as connection:
                 await connection.execute(
                     "INSERT INTO cursors (conversation_id, last_good_at) VALUES (%s, %s)"
@@ -86,13 +105,11 @@ class Intake:
         # What could not be read may hold a conversation that is new: the next time it is
         # looked for from where everything was read.
         async with self._store.transaction() as connection:
-            await connection.execute(
-                "INSERT INTO connections AS c (messenger, status, last_good_at)"
-                " VALUES (%s, 'connected', %s) ON CONFLICT (messenger) DO UPDATE"
-                " SET last_good_at = CASE WHEN %s OR c.last_good_at IS NULL"
-                " THEN EXCLUDED.last_good_at ELSE c.last_good_at END",
-                (messenger, begun, everything),
-            )
+            if everything:
+                await connection.execute(
+                    "UPDATE connections SET last_good_at = %s WHERE messenger = %s",
+                    (begun, messenger),
+                )
 
     async def _find_direct(self, messenger: str, adapter: Adapter) -> bool:
         """Note the conversations that registered people have with mindo alone. Gives
@@ -152,11 +169,23 @@ class Intake:
     ) -> tuple[int, bool]:
         """The number of a conversation, and whether it is watched. One that is not known is
         noted; of those only the ones between a person and mindo are watched."""
-        await connection.execute(
-            "INSERT INTO conversations (messenger, external_id, kind, watch)"
-            " VALUES (%s, %s, %s, %s) ON CONFLICT (messenger, external_id) DO NOTHING",
-            (messenger, name, kind, kind == "dm"),
+        listed = any(
+            one.id == name
+            for registered in self._config.messengers
+            if registered.name == messenger
+            for one in registered.conversations
         )
+        # One between a person and mindo is watched unless the configuration has its own
+        # word on it, also when it had one before.
+        insert = (
+            "INSERT INTO conversations AS c (messenger, external_id, kind, watch)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT (messenger, external_id) DO "
+        )
+        if kind == "dm" and not listed:
+            insert += "UPDATE SET kind = 'dm', watch = true WHERE NOT c.watch"
+        else:
+            insert += "NOTHING"
+        await connection.execute(insert.encode(), (messenger, name, kind, kind == "dm"))
         found = await connection.execute(
             "SELECT id, watch FROM conversations WHERE messenger = %s AND external_id = %s",
             (messenger, name),

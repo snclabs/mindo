@@ -167,7 +167,13 @@ class Slack:
 
     def _conversations_list(self, given: dict[str, str]) -> dict[str, Any]:
         assert given["types"] == "im"
-        return {"channels": [{"id": one, "user": user} for user, one in self.direct.items()]}
+        start = int(given.get("cursor") or 0)
+        listed = [{"id": one, "user": user} for user, one in self.direct.items()]
+        following = str(start + self.page) if start + self.page < len(listed) else ""
+        return {
+            "channels": listed[start : start + self.page],
+            "response_metadata": {"next_cursor": following},
+        }
 
     def _conversations_history(self, given: dict[str, str]) -> dict[str, Any]:
         if given["channel"] not in self.messages:

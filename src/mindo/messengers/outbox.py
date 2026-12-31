@@ -59,7 +59,7 @@ async def register(
                 on_screen[messenger.name, one.screen_name] = int(number)
     # Of one that is registered again later, what was written in between is not read.
     await connection.execute(
-        "UPDATE cursors SET last_good_at = NULL FROM conversations c"
+        "UPDATE cursors SET last_good_at = NULL, watched_from = NULL FROM conversations c"
         " WHERE c.id = conversation_id AND NOT c.watch"
     )
     # An ID is what it is; a name on the screen may be the same as the ID of another.

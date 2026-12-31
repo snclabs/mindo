@@ -16,3 +16,6 @@ ALTER TABLE attachments ADD COLUMN reference text;
 -- When everything in a messenger was last fetched to its end. A conversation that shows up
 -- later may have begun since then.
 ALTER TABLE connections ADD COLUMN last_good_at timestamptz;
+
+-- Since when a conversation is watched. What was written before that is not read.
+ALTER TABLE cursors ADD COLUMN watched_from timestamptz;

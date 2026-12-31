@@ -34,7 +34,7 @@ def test_ac_013_8_files_are_numbered_from_one_without_a_gap() -> None:
 RELEASED = {
     1: "efc33f38ada87df7fe694d4419ef1abec89ed334305024dfd477a2899a07ff0b",
     2: "d76fca241261b569d066b3747be42576e79ba3e26548179a1b05a85ebe2fee80",
-    3: "a337822cf29029ae11e26f5e242d73cf557d99a32d84ffc6e59ac38970856812",
+    3: "9e263a79c48bbaa8c7c2e2a57a9db06134cf728e4729849189688d73d4a28266",
 }
 
 

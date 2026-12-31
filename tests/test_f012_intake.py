@@ -14,10 +14,10 @@ from fakes.postgres import Server, server
 
 from mindo.config.model import Config, Messenger, Person
 from mindo.intake import LONGEST_BODY, Intake, ident_key
-from mindo.messengers import Incoming, outbox
+from mindo.messengers import Incoming, NotConnected, outbox
 from mindo.messengers.base import Attached
 from mindo.redact import Redactor
-from mindo.store import Store, StoreError, migrate
+from mindo.store import Store, StoreError, migrate, migrations
 
 KEY = "ghp_Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3Hf5Jg0SaQeUi"
 HIDING = Redactor([KEY])
@@ -241,15 +241,16 @@ async def test_message_without_end_is_shortened_and_that_is_told(
 
 
 async def good_since(store: Store, minutes: float) -> None:
-    """The last time everything was fetched was so many minutes ago."""
+    """The last time everything was fetched was so many minutes ago; mindo has been watching
+    for much longer."""
+    at = NOW - timedelta(minutes=minutes)
     async with store.transaction() as connection:
         await connection.execute(
-            "UPDATE cursors SET last_good_at = %s WHERE thread_ref = ''",
-            (NOW - timedelta(minutes=minutes),),
+            "UPDATE cursors SET last_good_at = %s, watched_from = %s - interval '99 d'"
+            " WHERE thread_ref = ''",
+            (at, NOW),
         )
-        await connection.execute(
-            "UPDATE connections SET last_good_at = %s", (NOW - timedelta(minutes=minutes),)
-        )
+        await connection.execute("UPDATE connections SET last_good_at = %s", (at,))
 
 
 @pytest.mark.docker
@@ -724,3 +725,116 @@ async def test_ac_007_2_what_could_not_be_read_once_is_read_later_from_where_it_
     await intake.catch_up("work", adapter)
 
     assert await kept(store) == ["direct"]
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-007-2")
+async def test_ac_007_2_direct_message_is_watched_also_after_it_was_taken_from_the_configuration(
+    store: Store, intake: Intake
+) -> None:
+    listed = Messenger.model_validate(
+        {**WORK.model_dump(exclude={"bot_token", "app_token", "conversations"}), "name": "work"}
+        | {"bot_token": "${K}", "app_token": "${K}", "conversations": [{"id": "D1"}]},
+        context={"env": {"K": "x"}},
+    )
+    for one in (listed, WORK):
+        async with store.transaction() as connection:
+            await outbox.register(connection, [one])
+
+    await intake.receive("work", None, message("direct", "1.1", conversation="D1", direct=True))
+
+    assert await kept(store) == ["direct"]
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-007-2")
+async def test_ac_007_2_first_look_that_fails_misses_nothing_from_then_on(
+    store: Store, intake: Intake
+) -> None:
+    played = Played()
+    adapter = FakeAdapter(played, "api")
+
+    async def breaks(*given: Any) -> Any:
+        raise NotConnected("gone")
+
+    adapter.direct_conversations = breaks  # type: ignore[method-assign]
+    with pytest.raises(NotConnected):
+        await intake.catch_up("work", adapter)
+    async with store.transaction() as connection:  # and all that was an hour ago
+        await connection.execute(
+            "UPDATE cursors SET last_good_at = last_good_at - interval '1 h',"
+            " watched_from = watched_from - interval '1 h'"
+        )
+    played.written = [message("before that", "1.0", -70), message("since then", "1.1", -30)]
+
+    await intake.catch_up("work", FakeAdapter(played, "api"))
+
+    assert await kept(store) == ["since then"]
+
+
+@pytest.mark.docker
+async def test_past_of_a_conversation_that_is_new_stays_unread(
+    store: Store, intake: Intake
+) -> None:
+    played = Played()
+    adapter = FakeAdapter(played, "api")
+    played.written = [message("just before", "1.0", -5)]
+
+    for _ in range(3):
+        await intake.catch_up("work", adapter)
+
+    assert await kept(store) == []
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-007-2")
+async def test_ac_007_2_time_is_that_of_the_messenger(store: Store, intake: Intake) -> None:
+    played = Played()
+    played.ahead = timedelta(hours=-2)  # its clock, behind that of this machine
+    adapter = FakeAdapter(played, "api")
+    await intake.catch_up("work", adapter)
+    there = datetime.now(UTC) + played.ahead + timedelta(seconds=1)
+    played.written = [written("m", "1.1", sent_at=there)]
+
+    await intake.catch_up("work", adapter)
+
+    assert await kept(store) == ["m"]
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-007-3")
+async def test_ac_007_3_message_kept_by_an_earlier_version_is_known(postgres: Server) -> None:
+    url = postgres.url(postgres.new_database("template0"))
+    migrate(url, HIDING, files=migrations()[:2])
+    opened = Store(url, HIDING)
+    await opened.open()
+    try:
+        async with opened.transaction() as connection:
+            await connection.execute(
+                "INSERT INTO conversations (messenger, external_id, kind, watch)"
+                " VALUES ('work', 'C1', 'channel', true)"
+            )
+            await connection.execute(
+                "INSERT INTO messages (conversation_id, direction, external_id, ident_key,"
+                " sent_at, body) VALUES (1, 'in', '1.1', 'k', now(), 'kept')"
+            )
+        migrate(url, HIDING)
+        await Intake(opened, HIDING, CONFIG).receive("work", None, message("again", "1.1"))
+        assert await kept(opened) == ["kept"]
+    finally:
+        await opened.close()
+
+
+async def test_direct_conversations_are_listed_to_their_end() -> None:
+    from fakes.slack import APP, BOT, slack
+
+    from mindo.messengers.slack import Slack
+
+    async with slack() as there:
+        there.page = 2
+        there.direct = {f"U{number}": f"D{number}" for number in range(7)}
+        adapter = Slack(BOT, APP, api=there.api)
+        found = await adapter.direct_conversations(["U0", "U6", "U9"])
+        await adapter.close()
+
+    assert found == {"U0": "D0", "U6": "D6"}
