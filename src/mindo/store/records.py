@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any
 
 import psycopg
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
@@ -23,6 +24,7 @@ from mindo.store.problems import StoreError, Unsure, said
 _LONGEST_PAYLOAD = 1_000_000
 _LONGEST_WORD = 1_000
 _CONNECT_SECONDS = 10
+_MAY_BE = "may have been kept or not"
 
 Row = AsyncIterator[psycopg.AsyncConnection]
 
@@ -84,10 +86,12 @@ class Store:
         *,
         most_connections: int = 10,
         wait_seconds: float = 30.0,
+        answer_seconds: float = 60.0,
     ) -> None:
         self._url = database_url
         self._redactor = redactor
         self._wait = wait_seconds
+        self._answer = answer_seconds
         self._pool = AsyncConnectionPool(
             database_url,
             min_size=1,
@@ -116,8 +120,13 @@ class Store:
             await self._pool.open()
             return
         except psycopg.Error as error:
-            problem = StoreError(f"the database cannot be used: {said(error, self._redactor)}")
+            problem = StoreError(
+                f"the database cannot be used: {self._said(error, connecting=True)}"
+            )
         raise problem from None
+
+    def _said(self, error: psycopg.Error, *, connecting: bool = False) -> str:
+        return said(error, self._redactor, connecting=connecting)
 
     async def close(self) -> None:
         await self._pool.close()
@@ -126,27 +135,42 @@ class Store:
     async def transaction(self) -> Row:
         """A connection, in a transaction that is kept at the end and undone on an error.
 
-        Raises StoreError for whatever is wrong with the database, and Unsure when nobody
-        can tell whether the end of the transaction was reached.
+        All of it has answer_seconds. Raises StoreError for whatever is wrong with the
+        database, and Unsure when nobody can tell whether the end was reached.
         """
         problem: StoreError
+        ending = False
+        limit = asyncio.timeout(None)
         try:
-            async with self._pool.connection() as connection:
+            async with limit, self._pool.connection() as connection:
+                limit.reschedule(asyncio.get_running_loop().time() + self._answer)
                 yield connection
-                try:
-                    await connection.commit()
-                    return
-                except psycopg.OperationalError as error:
-                    problem = Unsure(
-                        "the connection was lost while this was being written; it may have been"
-                        f" kept or not: {said(error, self._redactor)}"
-                    )
+                if connection.info.transaction_status == TransactionStatus.INERROR:
+                    # Someone has passed over an error. The database would undo all of it
+                    # now, and call that the end.
+                    raise StoreError("undone, because of an error in it that was passed over")
+                ending = True
+                await connection.commit()
+                return
+        except TimeoutError:
+            if not limit.expired():
+                raise  # of whoever uses the connection
+            words = f"the database did not answer within {self._answer:g} seconds"
+            problem = Unsure(f"{words}; it {_MAY_BE}") if ending else StoreError(words)
         except PoolTimeout:
             problem = StoreError(
                 f"no connection to the database was to be had within {self._wait:g} seconds"
             )
         except psycopg.Error as error:
-            problem = StoreError(f"the database refused: {said(error, self._redactor)}")
+            # A refusal of the database has a number; those of 08 and 57 are about the
+            # connection and the server, and say nothing of what became of the transaction.
+            lost = isinstance(error, psycopg.OperationalError) and (
+                error.sqlstate is None or error.sqlstate[:2] in ("08", "57")
+            )
+            if ending and lost:
+                problem = Unsure(f"the connection was lost; this {_MAY_BE}: {self._said(error)}")
+            else:
+                problem = StoreError(f"the database refused: {self._said(error)}")
         raise problem from None
 
     def _word(self, text: str) -> str:
@@ -156,7 +180,10 @@ class Store:
     def _kept(self, value: Any) -> Jsonb:
         """The value as it goes into the record: its secrets hidden, and then shortened if
         there is far too much of it."""
-        shown = self._redactor.written(value, _LONGEST_PAYLOAD + 1)
+        try:
+            shown = self._redactor.written(value, _LONGEST_PAYLOAD + 1)
+        except TypeError:  # JSON has no such keys; they are made text below
+            shown = ""
         if len(shown) > _LONGEST_PAYLOAD:
             kept: Any = {"cut": _text(shown[:_LONGEST_PAYLOAD])}
         else:
@@ -179,6 +206,11 @@ class Store:
     ) -> int:
         """The same in a transaction that does more, so that both are kept or neither."""
         kept = await asyncio.to_thread(self._kept, payload)
+        # One after the other until each is kept, so that an entry is never seen before one
+        # with a smaller id: whoever reads on from the last id would miss that one.
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('task_events', %s))", (task_id,)
+        )
         found = await connection.execute(
             "INSERT INTO task_events (task_id, kind, actor, payload) VALUES (%s, %s, %s, %s)"
             " RETURNING id",

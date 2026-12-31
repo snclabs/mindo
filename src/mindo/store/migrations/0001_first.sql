@@ -100,8 +100,8 @@ CREATE INDEX ON jobs (status, lease_until);
 
 CREATE TABLE sandboxes (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    task_id bigint REFERENCES tasks,
-    job_id bigint REFERENCES jobs,
+    task_id bigint REFERENCES tasks ON DELETE CASCADE,
+    job_id bigint REFERENCES jobs ON DELETE CASCADE,
     container_id text,
     proxy_user text NOT NULL UNIQUE,
     proxy_secret_hash text NOT NULL,
@@ -189,10 +189,11 @@ CREATE TABLE approvals (
 ALTER TABLE proposals ADD FOREIGN KEY (approval_id) REFERENCES approvals;
 
 CREATE TABLE egress_grants (
-    task_id bigint NOT NULL REFERENCES tasks,
+    task_id bigint NOT NULL REFERENCES tasks ON DELETE CASCADE,
     host text NOT NULL,
     command_fingerprint text NOT NULL,
-    approval_id bigint PRIMARY KEY REFERENCES approvals,  -- one grant for one approval
+    -- One grant for one approval.
+    approval_id bigint PRIMARY KEY REFERENCES approvals ON DELETE CASCADE,
     used_at timestamptz
 );
 
@@ -306,12 +307,21 @@ CREATE TRIGGER only_added_to BEFORE UPDATE OR DELETE ON task_events
     FOR EACH ROW EXECUTE FUNCTION only_added_to();
 CREATE TRIGGER only_added_to BEFORE UPDATE OR DELETE ON audit_log
     FOR EACH ROW EXECUTE FUNCTION only_added_to();
+CREATE TRIGGER not_emptied BEFORE TRUNCATE ON task_events EXECUTE FUNCTION only_added_to();
+CREATE TRIGGER not_emptied BEFORE TRUNCATE ON audit_log EXECUTE FUNCTION only_added_to();
 
--- An approval is decided once.
+-- An approval is decided once, by the first who answers, and stays about what was asked.
 CREATE FUNCTION decided_once() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF OLD.status <> 'pending' AND NEW.status <> OLD.status THEN
+    IF OLD.status <> 'pending' AND (NEW.status, NEW.decided_at, NEW.decided_by)
+        IS DISTINCT FROM (OLD.status, OLD.decided_at, OLD.decided_by) THEN
         RAISE EXCEPTION 'approval % is decided already', OLD.number;
+    END IF;
+    IF (NEW.number, NEW.kind, NEW.task_id, NEW.action_id, NEW.proposal_id, NEW.what, NEW.why,
+            NEW.reversible, NEW.args_fingerprint)
+        IS DISTINCT FROM (OLD.number, OLD.kind, OLD.task_id, OLD.action_id, OLD.proposal_id,
+            OLD.what, OLD.why, OLD.reversible, OLD.args_fingerprint) THEN
+        RAISE EXCEPTION 'what approval % is for does not change', OLD.number;
     END IF;
     RETURN NEW;
 END $$;

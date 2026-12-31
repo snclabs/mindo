@@ -14,9 +14,9 @@ class Unsure(StoreError):
     have been kept or not; whoever writes has to look before writing it again."""
 
 
-def said(error: Exception, redactor: Redactor) -> str:
+def said(error: Exception, redactor: Redactor, *, connecting: bool = False) -> str:
     """What the database or its library says went wrong, on one line."""
-    if isinstance(error, psycopg.ProgrammingError) and error.sqlstate is None:
+    if connecting and isinstance(error, psycopg.ProgrammingError) and error.sqlstate is None:
         # The library could not read the address. It says where, and shows the piece.
         return "database_url is not an address of a PostgreSQL database that can be read"
     words = error.diag.message_primary if isinstance(error, psycopg.Error) else None

@@ -18,6 +18,7 @@ from mindo.store.problems import StoreError, said
 
 _NAME = re.compile(r"(\d{4})_[a-z0-9_]+\.sql")
 _CONNECT_SECONDS = 10
+_LOCK_SECONDS = 120.0
 # Whoever brings the schema up to date holds this lock; any number that nobody else uses.
 _LOCK = 0x6D696E646F
 
@@ -45,7 +46,11 @@ def migrations() -> list[Migration]:
 
 
 def migrate(
-    database_url: str, redactor: Redactor, *, files: Sequence[Migration] | None = None
+    database_url: str,
+    redactor: Redactor,
+    *,
+    files: Sequence[Migration] | None = None,
+    lock_seconds: float = _LOCK_SECONDS,
 ) -> list[int]:
     """Bring the schema up to date; gives the versions that were applied.
 
@@ -58,6 +63,8 @@ def migrate(
         with psycopg.connect(
             database_url, autocommit=True, connect_timeout=_CONNECT_SECONDS
         ) as connection:
+            limit = f"{round(lock_seconds * 1000)}ms"
+            connection.execute("SELECT set_config('lock_timeout', %s, false)", (limit,))
             connection.execute("SELECT pg_advisory_lock(%s)", (_LOCK,))
             applied = _applied(connection)
             _check(applied, known)
@@ -68,7 +75,9 @@ def migrate(
                     done.append(one.version)
             return done
     except psycopg.Error as error:
-        problem = StoreError(f"the database cannot be used: {said(error, redactor)}")
+        problem = StoreError(
+            f"the database cannot be used: {said(error, redactor, connecting=True)}"
+        )
     # Raised out here, the error of the library does not go along with it.
     raise problem
 

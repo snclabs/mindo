@@ -50,8 +50,18 @@ def remove_what_was_left() -> None:
 
 
 class Server:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, container: str) -> None:
         self.port = port
+        self.container = container
+
+    @contextmanager
+    def silent(self) -> Iterator[None]:
+        """Meanwhile the server is there and does nothing at all."""
+        docker("pause", self.container)
+        try:
+            yield
+        finally:
+            docker("unpause", self.container)
 
     def url(self, database: str, password: str = PASSWORD) -> str:
         return f"postgresql://mindo:{password}@127.0.0.1:{self.port}/{database}"
@@ -85,7 +95,7 @@ def server() -> Iterator[Server]:
     )
     try:
         port = int(docker("port", container, "5432/tcp").splitlines()[0].rpartition(":")[2])
-        started = Server(port)
+        started = Server(port, container)
         for _ in range(300):
             try:
                 started.run("SELECT 1")

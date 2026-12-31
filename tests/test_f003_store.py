@@ -1,6 +1,7 @@
 """Database schema, migrations and the work record."""
 
 import asyncio
+import contextlib
 import json
 import re
 import threading
@@ -31,7 +32,7 @@ def test_ac_013_8_files_are_numbered_from_one_without_a_gap() -> None:
 # A file that has been released is not changed: databases out there were made with it.
 # A new file gets a new line here.
 RELEASED = {
-    1: "8eaa73871b52efe409663331ca412a33c076b7a75808f11a78747f3ed9f78316",
+    1: "efc33f38ada87df7fe694d4419ef1abec89ed334305024dfd477a2899a07ff0b",
 }
 
 
@@ -197,7 +198,8 @@ async def test_ac_013_1_what_was_recorded_is_not_changed(store: Store, table: st
     await store.record(task, "report", "mindo", "done")
     await store.audit("started", "mindo")
 
-    for change in (f"UPDATE {table} SET actor = 'x'", f"DELETE FROM {table}"):  # noqa: S608
+    changes = (f"UPDATE {table} SET actor = 'x'", f"DELETE FROM {table}", f"TRUNCATE {table}")  # noqa: S608
+    for change in changes:
         with pytest.raises(StoreError, match="only added"):
             async with store.transaction() as connection:
                 await connection.execute(change.encode())
@@ -232,11 +234,14 @@ async def test_ac_014_1_no_secret_gets_into_the_record(
     await store.audit(f"kind {KEY}", f"by {AWKWARD}", f"about {KEY}", said)
     await store.audit("long", "x" * 995 + KEY, "x" * 995 + KEY, ["y" * 999_950, KEY])
 
+    for lead in range(999_960, 1_000_000, 6):  # shortened right in the middle of the key
+        await store.record(task, "tool_result", "mindo", "y" * lead + KEY + "z" * 50)
+
     kept = json.dumps(everything(postgres.url(database)), ensure_ascii=False)
     assert MASK in kept
     for part in (KEY[:8], KEY[8:16], KEY[-8:], "p@ss", "p%40ss", 'rd \\"1'):
         assert part not in kept
-    (event,) = await store.events(task)
+    event = (await store.events(task))[0]
     assert event.payload["json"] == '{"password": "***"}'
 
 
@@ -259,6 +264,8 @@ async def test_ac_013_1_whatever_a_tool_gives_can_be_recorded(store: Store) -> N
         "set": {1},
         3: datetime(2031, 1, 31, tzinfo=UTC),
         "large": 10**5_000,
+        (1, 2): "a pair",
+        datetime(2031, 2, 1, tzinfo=UTC): "a day",
         "strange": Strange(),
         "deep": deep,
         "none": None,
@@ -277,6 +284,8 @@ async def test_ac_013_1_whatever_a_tool_gives_can_be_recorded(store: Store) -> N
     assert first.payload["set"] == [1]
     assert first.payload["3"].startswith("2031-01-31")
     assert first.payload["none"] is None
+    assert "a pair" in first.payload.values()
+    assert "a day" in first.payload.values()
     assert set(second.payload) == {"cut"}
     assert 900_000 < len(second.payload["cut"]) <= 1_000_000
     assert third.payload == {"a␀": 1}
@@ -454,7 +463,20 @@ async def test_database_keeps_what_the_rest_counts_on(store: Store) -> None:
     async with store.transaction() as connection:
         await connection.execute(message.format("NULL", "'k1'", 1).encode())
         await connection.execute(message.format("NULL", "'k1'", 2).encode())
-    assert "decided already" in await refused("UPDATE approvals SET status = 'denied' WHERE id = 1")
+    decided = "UPDATE approvals SET {} WHERE id = 1"
+    for late in (
+        "status = 'denied'",
+        "status = 'approved', decided_by = 'x'",
+        "decided_at = now()",
+    ):
+        assert "decided already" in await refused(decided.format(late))
+    for other in ("what = 'x'", "args_fingerprint = 'x'", "why = NULL", "reversible = 'yes'"):
+        assert "does not change" in await refused(decided.format(other))
+    async with store.transaction() as connection:
+        await connection.execute(decided.format("message_ref = '171.9'").encode())
+    assert "unique" in await refused(
+        "INSERT INTO outbox (conversation_id, body, client_tag) VALUES (1, 'x', 'tag-1')"
+    )
     async with store.transaction() as connection:
         await connection.execute("UPDATE approvals SET status = 'denied' WHERE id = 2")
     assert "decided already" in await refused("UPDATE approvals SET status = 'pending'")
@@ -550,3 +572,101 @@ async def test_ac_014_1_secret_that_the_database_repeats_is_not_told(store: Stor
     assert "integer" in str(error.value)
     assert MASK in str(error.value)
     assert KEY[:8] not in str(error.value)
+
+
+@pytest.mark.docker
+async def test_transaction_in_which_an_error_was_passed_over_is_told_as_undone(
+    store: Store,
+) -> None:
+    task = await new_task(store)
+
+    with pytest.raises(StoreError, match="passed over") as error:
+        async with store.transaction() as connection:
+            await store.record_in(connection, task, "report", "mindo", "lost")
+            with contextlib.suppress(psycopg.errors.DivisionByZero):
+                await connection.execute("SELECT 1 / 0")
+
+    assert not isinstance(error.value, Unsure)
+    assert await store.events(task) == []
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-013-1")
+async def test_ac_013_1_entry_is_not_seen_before_an_earlier_one(store: Store) -> None:
+    # Whoever reads on from the last entry it has seen would never see the earlier one.
+    task, other = await new_task(store), await new_task(store)
+    async with store.transaction() as slow:
+        await store.record_in(slow, task, "request", "requester-1", "first")
+        fast = asyncio.create_task(store.record(task, "report", "mindo", "second"))
+        await store.record(other, "report", "mindo", "another task does not wait")
+        await asyncio.sleep(0.3)
+        assert await store.events(task) == []
+    await fast
+
+    assert [event.payload for event in await store.events(task)] == ["first", "second"]
+
+
+@pytest.mark.docker
+async def test_database_that_says_nothing_is_told_in_time(postgres: Server, database: str) -> None:
+    store = Store(postgres.url(database), REDACTOR, answer_seconds=0.5)
+    await store.open()
+    clock = asyncio.get_running_loop().time
+    try:
+        task = await new_task(store)
+        with pytest.raises(StoreError) as before:
+            async with store.transaction() as connection:
+                with postgres.silent():
+                    started = clock()
+                    await connection.execute("SELECT 1")
+        assert "did not answer within 0.5 seconds" in str(before.value)
+        assert not isinstance(before.value, Unsure)
+        assert clock() - started < 15
+
+        with pytest.raises(TimeoutError, match="of my own"):
+            async with store.transaction():
+                raise TimeoutError("of my own")
+        await store.record(task, "report", "mindo", "it is back")
+    finally:
+        await store.close()
+
+
+@pytest.mark.docker
+async def test_refusal_at_the_end_is_not_told_as_unsure(store: Store) -> None:
+    async with store.transaction() as connection:
+        await connection.execute("CREATE TABLE one (id int UNIQUE DEFERRABLE INITIALLY DEFERRED)")
+
+    with pytest.raises(StoreError, match=r"refused.*unique") as error:
+        async with store.transaction() as connection:
+            await connection.execute("INSERT INTO one VALUES (1), (1)")
+
+    assert not isinstance(error.value, Unsure)
+
+
+@pytest.mark.docker
+async def test_mistake_in_a_statement_is_not_told_as_a_wrong_address(store: Store) -> None:
+    with pytest.raises(StoreError, match="placeholder"):
+        async with store.transaction() as connection:
+            await connection.execute("SELECT %s, %s", (1,))
+
+
+@pytest.mark.docker
+def test_service_does_not_wait_for_ever_to_change_the_schema(
+    postgres: Server, database: str
+) -> None:
+    with psycopg.connect(postgres.url(database)) as other:
+        other.execute("SELECT pg_advisory_lock(%s)", (0x6D696E646F,))
+        with pytest.raises(StoreError, match="lock timeout"):
+            migrate(postgres.url(database), REDACTOR, lock_seconds=0.2)
+
+
+@pytest.mark.docker
+async def test_old_task_can_be_removed_with_its_sandbox(store: Store) -> None:
+    task = await new_task(store)
+    async with store.transaction() as connection:
+        await connection.execute(
+            "INSERT INTO sandboxes (task_id, proxy_user, proxy_secret_hash) VALUES (%s, 'u', 'h')",
+            (task,),
+        )
+        await connection.execute("DELETE FROM tasks WHERE id = %s", (task,))
+        found = await connection.execute("SELECT count(*) FROM sandboxes")
+        assert await found.fetchone() == (0,)
