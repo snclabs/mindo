@@ -162,7 +162,8 @@ def _result_as_shown(event: Event, number: str) -> str:
     """A result as the LLM gets it. What a tool has given stands between two marks that
     nobody could know who wrote it, so that it cannot pretend to end and go on as mindo."""
     payload = event.payload
-    head = f"{number} ({payload['status']})"
+    failed = payload.get("material") and payload["status"] == "done" and not payload["worked"]
+    head = f"{number} ({'did not work' if failed else payload['status']})"
     if not payload.get("material"):
         return f"{head}: {payload['content']}"
     mark = payload["key"][:12]
@@ -328,6 +329,12 @@ class Journal:
             return {}
 
         await self._keep("llm", "llm", answer, count)
+
+    @property
+    def seen(self) -> int:
+        """Up to which entry the LLM had seen the journal when it gave its last reply."""
+        last, _ = self._last_reply()
+        return 0 if last is None else int(last.payload["seen"])
 
     async def refuse(self, call: ToolCall, why: str) -> None:
         """What was to be approved is not done."""

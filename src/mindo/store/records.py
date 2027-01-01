@@ -194,6 +194,7 @@ class Store:
                 problem = Unsure(f"the connection was lost; this {_MAY_BE}: {self._said(error)}")
             else:
                 problem = StoreError(f"the database refused: {self._said(error)}")
+                problem.refused = not lost
         raise problem from None
 
     def _word(self, text: str) -> str:

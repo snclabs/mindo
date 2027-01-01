@@ -153,16 +153,20 @@ def failed(done: str, why: str, needed: str | None) -> str:
     return "\n".join(lines)
 
 
-def not_shown_to_be_done(report: str, problems: list[str]) -> str:
+def not_shown_to_be_done(report: str, lacking: list[str]) -> str:
     return failed(
         report,
-        "다 됐는지 확인하지 못했습니다. " + " ".join(problems),
+        "다 됐는지 확인하지 못했습니다. 근거를 대지 못한 완료 조건: " + ", ".join(lacking),
         "위 내용을 확인해 주시고, 모자란 것이 있으면 다시 요청해 주세요.",
     )
 
 
-def so_far(done: list[str]) -> str:
-    return ", ".join(done) if done else "끝낸 단계가 없습니다."
+def so_far(done: list[str], changed: dict[str, int]) -> str:
+    said = ", ".join(done) if done else "끝낸 단계가 없습니다."
+    if changed:
+        calls = ", ".join(f"{name} {count}번" for name, count in changed.items())
+        said += f" 이미 실행한 것: {calls}"
+    return said
 
 
 def llm_does_nothing(said: str) -> str:

@@ -95,6 +95,7 @@ async def running(
 async def content_of(registry: Registry, name: str, **arguments: Any) -> str:
     outcome = await registry.call(name, arguments)
     assert outcome.status == "done", outcome
+    assert outcome.worked is not outcome.content.startswith('{"error": "')
     return outcome.content
 
 

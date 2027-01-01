@@ -8,6 +8,8 @@ from mindo.redact import Redactor
 class StoreError(Exception):
     """The database could not do what was asked. Nothing was written, unless it is Unsure."""
 
+    refused = False  # whether it was there and would not do it: it will not the next time
+
 
 class Unsure(StoreError):
     """The connection was lost while the database was asked to keep what was written. It may

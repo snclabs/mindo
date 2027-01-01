@@ -18,10 +18,12 @@ from mindo.config.model import Api
 from mindo.llm import LlmRejected, LlmUnavailable, Message, Reply, ToolCall, ToolSpec
 from mindo.messengers import outbox
 from mindo.queue import Queue
+from mindo.sandbox import Ran
 from mindo.store import Store, StoreError, migrate
-from mindo.tools import Registry, Tool, Unsuccessful
+from mindo.tools import Found, Registry, Tool, Unsuccessful
 from mindo.tools.api import api_tools
 from mindo.tools.mcp import _read
+from mindo.tools.workspace import workspace_tools
 from mindo.words import is_answer_to_approval
 
 pytestmark = pytest.mark.docker
@@ -85,8 +87,14 @@ class Work(World):
             await self.agent.work(lease)
         return lease is not None
 
-    def calls(self, *made: tuple[str, Any]) -> None:
-        """The LLM makes these calls in one reply."""
+    def calls(self, *made: tuple[str, Any], at_once: bool = False) -> None:
+        """The LLM makes these calls in one reply; but it finishes only in the next one,
+        when it has seen what came of the others."""
+        names = [name for name, _ in made]
+        tools = [name for name in names if name not in {one.spec.name for one in STEERING}]
+        if tools and names[-1] == "finish" and not at_once:
+            self.calls(*made[:-1])
+            made = made[-1:]
         self.llm.say(calls=[call(name, given, f"c{n}") for n, (name, given) in enumerate(made)])
 
     async def status(self) -> str:
@@ -180,7 +188,7 @@ async def test_ac_008_4_one_question_at_a_time_and_then_it_goes_on(world: Work) 
     world.calls(("plan", PLAN), ("look", {}), finish("R4"))
     await world.work()
     assert await world.status() == "done"
-    shown = world.llm.requests[-1]["messages"]
+    shown = world.llm.requests[1]["messages"]
     assert [one["role"] for one in shown] == ["system", "user", "assistant", "tool", "tool", "user"]
     assert "not_begun" in shown[4]["content"]
     assert json.loads(shown[5]["content"]) == {"from": "r1", "says": "이번 달"}
@@ -198,7 +206,7 @@ async def test_ac_008_4_what_was_said_meanwhile_is_read_before_it_asks_or_ends(
         "finish": finish("R2"),
         "give_up": ("give_up", {"done": "a", "why": "b", "needed": "c"}),
     }[how]
-    world.calls(("plan", PLAN), ("look", {}), last)
+    world.calls(("plan", PLAN), ("look", {}), last, at_once=True)
     world.calls(("give_up", {"done": "x", "why": "y", "needed": "z"}))
     real, count = world.client.chat, 0
 
@@ -263,7 +271,7 @@ async def test_ac_009_2_after_three_failed_checks_it_stops_and_says_so(world: Wo
     assert await world.status() == "failed"
     text = (await world.said())[-1][1]
     assert "한 일: 주문을 셌습니다" in text
-    assert "원인: 다 됐는지 확인하지 못했습니다. There is no result R7." in text
+    assert "원인: 다 됐는지 확인하지 못했습니다. 근거를 대지 못한 완료 조건: 주문 수를 안다" in text
     assert "필요한 것:" in text
 
 
@@ -435,7 +443,7 @@ async def test_llm_that_is_away_is_waited_for(world: Work) -> None:
         world.llm.answer(503, {})
     world.calls(("plan", PLAN), ("look", {}), finish("R2"))
     await world.work()
-    assert world.llm.received == 5
+    assert world.llm.received == 6
     assert await world.status() == "done"
 
 
@@ -773,7 +781,9 @@ async def test_what_the_database_will_never_take_ends_the_task(
     await world.asked()
 
     async def never(*given: Any, **more: Any) -> None:
-        raise StoreError("the database refused: something")
+        error = StoreError("the database refused: something")
+        error.refused = True
+        raise error
 
     monkeypatch.setattr(world.store, "plan_in", never)
     for _ in range(3):
@@ -832,3 +842,146 @@ def test_results_the_llm_has_not_seen_yet_are_not_left_out() -> None:
     shorter = fitted(said, 10)
     assert "left out" in shorter[2].content
     assert shorter[3:] == said[3:]
+
+
+@pytest.mark.ac("AC-009-2")
+async def test_ac_009_2_result_that_was_not_looked_at_is_no_evidence(world: Work) -> None:
+    """It says what came of a look before it can know."""
+    world.shop = {"orders": 0}
+    await world.asked()
+    world.calls(("plan", PLAN), ("look", {}), finish("R2"), at_once=True)
+    world.calls(finish("R2", report="주문은 없습니다."))
+    await world.work()
+    assert [status for status, _ in await world.results()] == ["done", "done", "not_begun", "done"]
+    assert (await world.said())[-1][1].startswith("주문은 없습니다.")
+    assert await world.rows("SELECT verify_failures FROM tasks") == [(0,)]
+
+
+@pytest.mark.ac("AC-009-2")
+@pytest.mark.parametrize("answered", [True, False])
+async def test_ac_009_2_what_somebody_has_confirmed_is_evidence(
+    world: Work, answered: bool
+) -> None:
+    async def cut_off(arguments: Mapping[str, Any], context: Any) -> Any:
+        raise asyncio.CancelledError
+
+    world.registry.add(Tool(ToolSpec("cut", "", ANYTHING), "write", cut_off))
+    thread = await world.asked()
+    world.calls(("plan", PLAN), ("cut", {}))
+    with pytest.raises(asyncio.CancelledError):
+        await world.work()
+    await world.work()
+    assert await world.status() == "waiting_answer"
+    if answered:
+        await world.comes("네, 됐어요", thread=thread)
+        await world.triage.accept_due()
+    else:
+        await world.rows("UPDATE tasks SET status = 'queued' RETURNING 1")
+    world.calls(finish("R2"))
+    world.calls(("give_up", {"done": "a", "why": "b", "needed": "c"}))
+    await world.work()
+    assert await world.status() == ("done" if answered else "failed")
+
+
+async def test_work_that_was_ended_shows_nothing(world: Work) -> None:
+    async def cut_off(arguments: Mapping[str, Any], context: Any) -> Any:
+        raise asyncio.CancelledError
+
+    async def ended(arguments: Mapping[str, Any], context: Any, since: Any) -> Found:
+        return Found("ended", "it was ended")
+
+    world.registry.add(Tool(ToolSpec("cut", "", ANYTHING), "write", cut_off, find=ended))
+    await world.asked()
+    world.calls(("plan", PLAN), ("cut", {}))
+    with pytest.raises(asyncio.CancelledError):
+        await world.work()
+    world.calls(finish("R2"))
+    world.calls(("give_up", {"done": "a", "why": "b", "needed": "c"}))
+    await world.work()
+    assert [status for status, _ in await world.results()] == ["done", "ended", "refused", "done"]
+
+
+@pytest.mark.parametrize(
+    ("ran", "worked"),
+    [(Ran(0, "x"), True), (Ran(1, "x"), False), (Ran(None, "x", "too long"), False)],
+)
+async def test_command_says_itself_whether_it_worked(ran: Ran, worked: bool) -> None:
+    class Place:
+        async def run(self, command: str, *, seconds: float) -> Ran:
+            return ran
+
+    async def of(context: Any) -> Any:
+        return Place()
+
+    registry = Registry(HIDING)
+    for tool in workspace_tools(of):
+        registry.add(tool)
+    assert (await registry.call("workspace_run", {"command": "x"})).worked is worked
+
+
+async def test_result_that_did_not_work_is_shown_as_such(world: Work) -> None:
+    await world.asked()
+    world.calls(("plan", PLAN), ("runs", {"n": 1}), ("runs", {"n": 0}))
+    world.calls(("give_up", {"done": "a", "why": "b", "needed": "c"}))
+    await world.work()
+    shown = [one["content"] for one in world.llm.requests[1]["messages"] if one["role"] == "tool"]
+    assert [one.partition(")")[0] for one in shown] == ["R1 (done", "R2 (did not work", "R3 (done"]
+
+
+def test_what_is_left_out_keeps_its_number_and_long_calls_go_last() -> None:
+    long = ToolCall("a", "write", json.dumps({"text": "x" * 5_000}))
+    said = [
+        Message("user", "u"),
+        Message("assistant", "", (long, ToolCall("b", "look", "{}"))),
+        Message("tool", "R1 (done): " + "y" * 3_000, tool_call_id="a"),
+        Message("tool", "R2 (done): z", tool_call_id="b"),
+        Message("assistant", "", (long,)),
+        Message("tool", "R3 (done): " + "y" * 3_000, tool_call_id="a"),
+    ]
+    some = fitted(said, 14_000)
+    assert some[2].content.startswith("R1 (done): left out")
+    assert some[1] == said[1]
+    less = fitted(said, 100)
+    first, second = less[1].tool_calls
+    assert "left out" in json.loads(first.arguments)["arguments"]
+    assert second.arguments == "{}"
+    assert less[3:] == said[3:]
+
+
+async def test_same_step_twice_keeps_what_is_done(world: Work) -> None:
+    steps = ["검사", "고치기", "검사"]
+    await world.asked()
+    world.calls(("plan", PLAN | {"steps": steps}), ("step", {"number": 1, "state": "done"}))
+    world.calls(("plan", PLAN | {"steps": [*steps, "보고"]}))
+    world.calls(("give_up", {"done": "a", "why": "b", "needed": "c"}))
+    await world.work()
+    ((plan,),) = await world.rows("SELECT plan FROM tasks")
+    assert [one["state"] for one in plan["steps"]] == ["done", "left", "left", "left"]
+
+
+async def test_database_that_was_away_does_not_end_the_task(
+    world: Work, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await world.asked()
+    real = world.client.chat
+
+    async def away(*given: Any) -> Any:
+        raise StoreError("the connection was lost")
+
+    world.client.chat = away  # type: ignore[method-assign]
+    for _ in range(5):
+        assert await world.work()
+    assert await world.status() == "running"
+    world.client.chat = real  # type: ignore[method-assign]
+    world.calls(("plan", PLAN), ("look", {}), finish("R2"))
+    await world.work()
+    assert await world.status() == "done"
+
+
+async def test_failure_tells_what_was_changed_already(world: Work) -> None:
+    await world.asked()
+    world.calls(("plan", PLAN), ("order", {"n": 1}), ("order", {"n": 2}), ("look", {}))
+    for _ in range(3):
+        world.llm.say("음")
+    await world.work()
+    assert "이미 실행한 것: order 2번" in (await world.said())[-1][1]

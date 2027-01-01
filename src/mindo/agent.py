@@ -5,6 +5,7 @@ alone: the work goes on from the journal and the row of the task, whoever does i
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -34,10 +35,15 @@ _MOST_TROUBLE = 3
 _LONGEST_CONVERSATION = 400_000  # characters
 _SHORTEST_CONVERSATION = 25_000
 _LONGEST_WAIT = 300.0
-_LEFT_OUT = "(this result is left out here, as it was long ago; get it again if it is needed)"
+_LEFT_OUT = "left out here, as it was long ago; get it again if it is needed"
+_LONG_ARGUMENTS = 1_000
 _NO_PLAN = (
     "There is no plan yet. Call plan first, or ask when something is missing. Until then you"
     " can only read."
+)
+_NOT_SEEN = (
+    "This was not checked: you name a result that came of this same reply, and have not seen"
+    " it yet. Look at it, and call finish when it does show what you say."
 )
 _USE_A_TOOL = "Nobody sees what you write here. Go on with a tool: finish when it is done."
 _SHORT = {"type": "string", "pattern": r"\S", "maxLength": 300}  # with something in it
@@ -169,9 +175,10 @@ async def workspace_of(context: Any) -> Workspace:
 
 
 def fitted(said: Sequence[Message], longest: int) -> list[Message]:
-    """The conversation with its oldest results left out until it is no longer than that.
-    What people have said stays, and so does what was called; and what has come of the last
-    reply, which the LLM has not seen yet."""
+    """The conversation with the longest of what is old left out until it is no longer than
+    that: first the results, each of which keeps its number, then what was written in calls.
+    What people have said stays; and what has come of the last reply, which the LLM has not
+    seen yet."""
     left = sum(
         len(one.content) + sum(len(call.arguments) for call in one.tool_calls) for one in said
     )
@@ -179,10 +186,22 @@ def fitted(said: Sequence[Message], longest: int) -> list[Message]:
     last = max((n for n, one in enumerate(said) if one.role == "assistant"), default=len(said))
     for place, one in enumerate(shown[:last]):
         if left <= longest:
+            return shown
+        short = f"{one.content[:30].partition(')')[0]}): {_LEFT_OUT}"
+        if one.role == "tool" and len(one.content) > len(short):
+            left -= len(one.content) - len(short)
+            shown[place] = Message("tool", short, tool_call_id=one.tool_call_id)
+    gone = json.dumps({"arguments": _LEFT_OUT})
+    for place, one in enumerate(shown[:last]):
+        if left <= longest:
             break
-        if one.role == "tool" and len(one.content) > len(_LEFT_OUT):
-            left -= len(one.content) - len(_LEFT_OUT)
-            shown[place] = Message("tool", _LEFT_OUT, tool_call_id=one.tool_call_id)
+        calls = tuple(
+            replace(call, arguments=gone) if len(call.arguments) > _LONG_ARGUMENTS else call
+            for call in one.tool_calls
+        )
+        left -= sum(len(call.arguments) for call in one.tool_calls)
+        left += sum(len(call.arguments) for call in calls)
+        shown[place] = replace(one, tool_calls=calls)
     return shown
 
 
@@ -311,11 +330,13 @@ class _Work:
     async def _plan(self, given: Mapping[str, Any]) -> Steered:
         before = self._standing.plan or {}
         goal, *criteria = (self._as_kept(one) for one in (given["goal"], *given["done_criteria"]))
-        stood = {one["text"]: one["state"] for one in before.get("steps", [])}
-        steps = [
-            {"text": step, "state": stood.get(step, "left")}
-            for step in map(self._as_kept, given["steps"])
-        ]
+        stood: dict[str, list[str]] = {}  # the same step may be there more than once
+        for one in before.get("steps", []):
+            stood.setdefault(one["text"], []).append(one["state"])
+        steps = []
+        for step in map(self._as_kept, given["steps"]):
+            states = stood.get(step) or ["left"]
+            steps.append({"text": step, "state": states.pop(0)})
         plan = {"goal": goal, "steps": steps}
         new = before.get("goal") != plan["goal"] or list(self._standing.criteria) != criteria
 
@@ -360,10 +381,11 @@ class _Work:
 
         return Steered("done", "It is sent.", say)
 
-    def _lacking(self, given: Mapping[str, Any], events: Sequence[Event]) -> list[str]:
-        """What is amiss with the evidence that the task is done."""
-        if self._standing.plan is None:
-            return [_NO_PLAN]
+    def _evidence(
+        self, given: Mapping[str, Any], events: Sequence[Event]
+    ) -> tuple[dict[int, list[str]], bool]:
+        """What is amiss with the evidence that the task is done, by the criterion; and
+        whether some of it is a result that the LLM has not even seen."""
         numbers = result_numbers(events)
         results = {numbers[event.id]: event for event in events if event.kind == "result"}
         # Whatever became of it: one that was refused or cut off is no reason to go without.
@@ -371,27 +393,41 @@ class _Work:
             one["name"] for event in events if event.kind == "llm" for one in event.payload["calls"]
         ]
         used_tools = any(name not in _STEERED for name in called)
+        answers = [event.id for event in events if event.kind == "reply"]
         shown: dict[int, list[str]] = {}
         for one in given["evidence"]:
             named = [str(name).strip().upper() for name in one["results"]]
             shown.setdefault(int(one["criterion"]), []).extend(named)
-        problems = []
+        unseen = False
+        problems: dict[int, list[str]] = {}
         for number, criterion in enumerate(self._standing.criteria, 1):
             named = shown.get(number, [])
+            amiss = problems.setdefault(number, [])
             if number not in shown:
-                problems.append(f"Criterion {number} ({criterion}) has no evidence.")
+                amiss.append(f"Criterion {number} ({criterion}) has no evidence.")
             elif not named and used_tools:
-                problems.append(f"Criterion {number} ({criterion}) names no result.")
+                amiss.append(f"Criterion {number} ({criterion}) names no result.")
             for name in named:
-                if name not in results:
-                    problems.append(f"There is no result {name[:20]}.")
-                elif not results[name].payload.get("worked"):
-                    problems.append(f"{name} does not show that anything went well.")
-        return problems
+                result = results.get(name)
+                if result is None:
+                    amiss.append(f"There is no result {name[:20]}.")
+                    continue
+                unseen = unseen or result.id > self._journal.seen
+                # What nobody could tell, somebody has looked at and told.
+                told = result.payload["status"] == "unknown" and any(
+                    result.id < answer <= self._journal.seen for answer in answers
+                )
+                if not result.payload.get("worked") and not told:
+                    amiss.append(f"{name} does not show that anything went well.")
+        return {number: amiss for number, amiss in problems.items() if amiss}, unseen
 
     async def _finish(self, given: Mapping[str, Any]) -> Steered:
-        problems = self._lacking(given, await self._journal.read())
-        if not problems:
+        if self._standing.plan is None:
+            return Steered("refused", _NO_PLAN)
+        lacking, unseen = self._evidence(given, await self._journal.read())
+        if unseen:
+            return Steered("not_begun", _NOT_SEEN)
+        if not lacking:
             why = {int(one["criterion"]): one["why"] for one in given["evidence"]}
             checked = [(one, why[n]) for n, one in enumerate(self._standing.criteria, 1)]
 
@@ -400,7 +436,8 @@ class _Work:
 
             return Steered("done", "It is reported.", report, TaskStatus.DONE)
         failed = self._standing.failed_checks + 1
-        said = f"It is not shown to be done. {' '.join(problems)}"
+        problems = " ".join(one for amiss in lacking.values() for one in amiss)
+        said = f"It is not shown to be done. {problems}"
 
         async def count(connection: psycopg.AsyncConnection) -> None:
             await connection.execute(
@@ -415,7 +452,8 @@ class _Work:
 
         async def fail(connection: psycopg.AsyncConnection) -> None:
             await count(connection)
-            await self._say(connection, messages.not_shown_to_be_done(given["report"], problems))
+            of_these = [self._standing.criteria[number - 1] for number in lacking]
+            await self._say(connection, messages.not_shown_to_be_done(given["report"], of_these))
 
         return Steered("refused", said, fail, TaskStatus.FAILED)
 
@@ -430,9 +468,14 @@ class _Work:
         """End the task, as mindo itself cannot go on with it."""
         plan = self._standing.plan
         done = [one["text"] for one in plan["steps"] if one["state"] == "done"] if plan else []
+        changed: dict[str, int] = {}
+        for event in await self._journal.read():
+            if event.kind == "intent" and event.payload["changes"]:
+                changed[event.payload["tool"]] = changed.get(event.payload["tool"], 0) + 1
+        so_far = messages.so_far(done, changed)
         async with self._lease.transaction() as connection:
             await self._lease.record_in(connection, "failed", "mindo", {"text": why})
-            await self._say(connection, messages.failed(messages.so_far(done), why, None))
+            await self._say(connection, messages.failed(so_far, why, None))
             await self._lease.move_in(connection, TaskStatus.FAILED)
 
     async def trouble(self, error: Exception) -> None:
@@ -441,6 +484,9 @@ class _Work:
         said = self._short(f"{type(error).__name__}: {error}")
         _LOG.error("the work on task %s was broken off: %s", self._lease.task, said)
         await self._look()
+        if isinstance(error, StoreError) and not error.refused:
+            await self._lease.let_go()  # the database was away, and is there again
+            return
         before = 0
         for event in reversed(await self._journal.read()):
             if event.kind != "trouble":
