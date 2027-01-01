@@ -84,3 +84,28 @@ async def for_person(
         for number, status, _, body, where, _, place in rows[:_MOST]
     ]
     return messages.under_way(lines, len(rows) - len(lines))
+
+
+async def so_far(connection: psycopg.AsyncConnection, task: int) -> str:
+    """What was done of a task that comes to its end before it is done: the steps, and what
+    was changed on the way, also where nobody knows what came of it."""
+    found = await connection.execute("SELECT plan FROM tasks WHERE id = %s", (task,))
+    (plan,) = await found.fetchone() or (None,)
+    found = await connection.execute(
+        "SELECT target, count(*) FILTER (WHERE came = 'done'),"
+        " count(*) FILTER (WHERE came = 'failed'), count(*) FILTER (WHERE came = 'unknown')"
+        " FROM (SELECT target, id, CASE WHEN result IS NULL"
+        " OR result->>'status' IN ('unknown', 'ended')"
+        " OR (result->>'maybe_done')::boolean"
+        " THEN 'unknown' WHEN result->>'status' = 'not_done' THEN 'not_done'"
+        " WHEN result->>'status' = 'done' AND coalesce((result->>'worked')::boolean, true)"
+        " THEN 'done' ELSE 'failed' END AS came FROM actions WHERE task_id = %s) AS a"
+        " GROUP BY target ORDER BY min(id)",
+        (task,),
+    )
+    came: tuple[dict[str, int], ...] = ({}, {}, {})
+    for target, *counts in await found.fetchall():
+        for kind, count in zip(came, counts, strict=True):
+            if count:
+                kind[str(target)] = int(count)
+    return messages.so_far(_steps(plan, "done"), *came)

@@ -37,7 +37,7 @@ from mindo.config import Secret
 from mindo.config.model import ActionClass, McpServer
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Tool, Unsuccessful
+from mindo.tools.base import MaybeDone, Tool, Unsuccessful
 from mindo.tools.policy import registered_class
 from mindo.tools.registry import Registry
 
@@ -610,23 +610,25 @@ class _Link:
             with anyio.fail_after(seconds):
                 result = await client.call_tool(tool, dict(arguments), read_timeout_seconds=seconds)
             self.heard()
-            return _read(result)
+            read = _read(result)
+            # A tool that says it has failed may have done a part of it.
+            return MaybeDone(read) if isinstance(read, Unsuccessful) else read
         except RequestTimeoutError, TimeoutError:
             self._doubt.set()
             detail = f"no answer within {seconds:g} seconds.{unsure}"
-            return Unsuccessful({"error": "timeout", "detail": detail})
+            return MaybeDone({"error": "timeout", "detail": detail})
         except _GONE as error:
             why = self._why(error, began)
             if self._client is client:  # and not one that was made since
                 self._client, self._ended = None, self._in_a_line(why)
                 self._doubt.set()
-            return Unsuccessful({"error": "connection", "detail": f"{why}.{unsure}"})
+            return MaybeDone({"error": "connection", "detail": f"{why}.{unsure}"})
         except Exception as error:
             # That may be this call or the whole server. A look at it will tell.
             self._doubt.set()
             kind = "connection" if self._was_refused(began) else "tool"
             detail = f"{self._why(error, began)}.{unsure}"
-            return Unsuccessful({"error": kind, "detail": detail})
+            return MaybeDone({"error": kind, "detail": detail})
         finally:
             self._calls -= 1
 

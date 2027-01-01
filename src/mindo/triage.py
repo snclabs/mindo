@@ -22,9 +22,10 @@ from mindo.llm import LlmClient, LlmError, LlmRejected, LlmUnavailable, Message
 from mindo.messengers import Adapter, Busy, Incoming, NotConnected, Refused, outbox
 from mindo.queue import back_in_line
 from mindo.redact import Redactor
+from mindo.stopping import let_go_on_in, stop_in
 from mindo.store import Store, StoreError, storable
 from mindo.tasks import UNFINISHED, TaskStatus
-from mindo.words import is_all
+from mindo.words import GO_ON, NO_MORE, is_all
 
 _LOG = logging.getLogger(__name__)
 _LONGEST_SHOWN = 8_000
@@ -88,6 +89,9 @@ class _Thread:
     earlier: bool  # whether the message was written before the request of that task
     asked: bool  # whether mindo has asked in it whether something is meant for it
     before: tuple[str, ...]  # what people who may ask have said in it before
+    at_limit: bool = False  # whether that task waits to be told whether to go on
+    stopping: bool = False  # whether that task was told to stop, and is just about to
+    called_off: bool = False  # whether a stop was written after the message, and dealt with
 
 
 # The task of a thread is looked for by the message the thread began with, which is what a
@@ -102,7 +106,10 @@ SELECT * FROM (
             ORDER BY m.sent_at, m.id) AS place,
         EXISTS (SELECT 1 FROM tasks t WHERE t.conversation_id = m.conversation_id
             AND t.thread_ref = coalesce(m.thread_ref, m.external_id)
-            AND t.status = ANY(%(unfinished)s)) AS has_task
+            AND t.status = ANY(%(unfinished)s)) AS has_task,
+        EXISTS (SELECT 1 FROM tasks t WHERE t.conversation_id = m.conversation_id
+            AND t.thread_ref = coalesce(m.thread_ref, m.external_id)
+            AND t.status = 'running' AND t.stop_requested_at IS NOT NULL) AS stopping
     FROM messages m JOIN conversations c ON c.id = m.conversation_id
     WHERE m.direction = 'in' AND m.triage = 'pending'
 ) AS w
@@ -142,6 +149,8 @@ class Triage:
         self._llm_seconds = llm_seconds
         self._known = {person.name for person in config.people}
         self._may_ask = {one.name for one in config.people if "requester" in one.roles}
+        self._stop_words = (*config.phrases.stop, *NO_MORE)
+        self._may_approve = {one.name for one in config.people if "approver" in one.roles}
         self._llm_from = 0.0  # the LLM is not asked before this moment
         self._noting = asyncio.Lock()
         self._not_acknowledged: dict[int, int] = {}  # how often it did not work
@@ -220,18 +229,19 @@ class Triage:
         self._not_judged.pop(row.id, None)
         return 1
 
-    async def _waiting(self, which: str) -> list[_Row]:
+    async def _waiting(self, which: str, most: int = 50) -> list[_Row]:
         now = time.monotonic()
         async with self._store.transaction() as connection:
             found = await connection.execute(
                 (
                     f"{_WAITING} WHERE ({which}) AND NOT id = ANY(%(later)s)"
-                    " ORDER BY sent_at, id LIMIT 50"
+                    " ORDER BY sent_at, id LIMIT %(most)s"
                 ).encode(),
                 {
                     "later": [one for one, (_, at) in self._trouble.items() if at > now],
                     "unfinished": [str(one) for one in UNFINISHED],
                     "may_ask": sorted(self._may_ask),
+                    "most": most,
                 },
             )
             return [_Row(*row[:13]) for row in await found.fetchall()]
@@ -242,30 +252,39 @@ class Triage:
 
     async def accept_due(self) -> int:
         """Deal with the messages for which no LLM is needed. Gives how many there were."""
-        rows = await self._waiting(_AT_ONCE_DECIDED)
+        done = 0
+        # What is left where a task is just stopping does not take the place of the others.
+        rows = await self._waiting(f"({_AT_ONCE_DECIDED}) AND NOT stopping")
+        rows += await self._waiting(f"({_AT_ONCE_DECIDED}) AND stopping", 500)
         for row in rows:
             try:
-                await self._accept_or_leave(row)
+                done += await self._accept_or_leave(row)
             except Exception as error:
                 # Somebody waits for a sign: the next try is soon.
                 self._put_off(row, error, min(self._every, self._again))
-        return len(rows)
+        return done
 
-    async def _accept_or_leave(self, row: _Row) -> None:
+    async def _accept_or_leave(self, row: _Row) -> bool:
+        """Gives whether the message was dealt with, and not left for later."""
         unheard = False
         async with self._store.transaction() as connection:
             thread = await self._look(connection, row)
-            if thread is None or await self._decide(connection, row, thread):
-                return
+            if thread is None:
+                return True
+            if self._comes_after(row, thread):
+                return False
+            if await self._decide(connection, row, thread):
+                return True
             if not row.mentions_mindo:
-                return  # its task has just come to an end: that is for the LLM to judge
-            await self._accept(connection, row, thread)
+                return False  # its task has just come to an end: that is for the LLM to judge
             if await self._llm_is_down(connection):
                 await self._say(connection, row, messages.accepted_without_llm())
             else:
                 unheard = True
+            await self._accept(connection, row, thread)
         if unheard:
             self._fresh.append((row, time.monotonic()))
+        return True
 
     async def _decide(
         self, connection: psycopg.AsyncConnection, row: _Row, thread: _Thread
@@ -274,6 +293,16 @@ class Triage:
         and where it was written. Gives whether that was enough."""
         if not row.watched:
             await self._store.sort_message_in(connection, row.id, "not_request")
+        elif thread.called_off and row.sender in self._known:
+            # It only comes in now, but what was written since has settled it.
+            await self._store.sort_message_in(connection, row.id, "n/a")
+        elif (
+            row.sender in self._known
+            and thread.task is not None
+            and not thread.earlier
+            and await self._steers(connection, row, thread.task)
+        ):
+            await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
         elif row.sender in self._known and thread.task is not None and self._asks_how(row):
             await self._say(connection, row, await progress.of_task(connection, thread.task))
             await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
@@ -285,7 +314,20 @@ class Triage:
             if not thread.earlier:  # written before the task began, it answers nothing
                 await back_in_line(connection, thread.task, TaskStatus.WAITING_ANSWER)
             await self._store.record_in(connection, thread.task, kind, row.sender, said)
+            if thread.at_limit:
+                # Asked once more, and waited for from now on.
+                asked = {"text": messages.go_on_or_stop()}
+                await self._store.record_in(connection, thread.task, "limit", "mindo", asked)
+                await self._say(connection, row, messages.go_on_or_stop())
             await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
+        elif row.sender in self._known and self._says_stop(row):
+            # There is nothing to stop here but what was not begun yet; and it is no request
+            # for work either.
+            if await self._call_off_waiting(connection, row):
+                await self._say(connection, row, messages.will_not_begin())
+            elif row.mentions_mindo:
+                await self._say(connection, row, messages.which_to_stop())
+            await self._store.sort_message_in(connection, row.id, "n/a")
         elif row.sender not in self._may_ask:
             if row.mentions_mindo:
                 await self._say(connection, row, messages.no_right())
@@ -300,6 +342,49 @@ class Triage:
         else:
             return False
         return True
+
+    async def _steers(self, connection: psycopg.AsyncConnection, row: _Row, task: int) -> bool:
+        """Whether the message says that the task of its thread is to stop, or to go on
+        after a limit; it is seen to then. Only whoever asked for the task and the approvers
+        have a say in that."""
+        found = await connection.execute(
+            "SELECT requester_key, status FROM tasks WHERE id = %s", (task,)
+        )
+        requester, status = await found.fetchone() or ("", "")
+        waits = status == TaskStatus.AT_LIMIT
+        on = waits and is_all(row.body, GO_ON, row.mentions_mindo)
+        stop = self._says_stop(row)
+        if not on and not stop:
+            return False
+        # Whenever it is said, it is also about what was written before and not begun yet.
+        if stop and await self._call_off_waiting(connection, row):
+            await self._say(connection, row, messages.will_not_begin())
+        if row.sender != requester and row.sender not in self._may_approve:
+            await self._say(connection, row, messages.no_right_to_stop())
+            detail = {"message": row.external_id, "task": task}
+            await self._store.audit_in(connection, "no_right", row.sender, row.conversation, detail)
+        elif stop:
+            said = await stop_in(connection, self._store, task, row.sender)
+            if said is not None:
+                await self._say(connection, row, said)
+        else:
+            await let_go_on_in(connection, task)
+            await self._say(connection, row, messages.going_on())
+        return True
+
+    def _comes_after(self, row: _Row, thread: _Thread) -> bool:
+        """Whether the message has to wait until the task of its thread has stopped, as it
+        was told to: it is no word to that task any more, but may ask for something new."""
+        return thread.stopping and not (self._says_stop(row) or self._asks_how(row))
+
+    async def _call_off_waiting(self, connection: psycopg.AsyncConnection, row: _Row) -> bool:
+        """What was written in the thread before this, and still waits to be judged, is not
+        begun any more. That is for whoever wrote it to say, and for the approvers."""
+        whose = sorted(self._may_ask) if row.sender in self._may_approve else [row.sender]
+        return await self._store.leave_waiting_in(connection, row.id, whose)
+
+    def _says_stop(self, row: _Row) -> bool:
+        return is_all(row.body, self._stop_words, row.mentions_mindo)
 
     def _asks_how(self, row: _Row) -> bool:
         """Whether the message asks how it stands, and nothing else."""
@@ -321,7 +406,8 @@ class Triage:
             return None
         where = (row.conversation_id, row.thread)
         found = await connection.execute(
-            "SELECT t.id, (m.sent_at, m.id) > (%s, %s) FROM tasks t"
+            "SELECT t.id, (m.sent_at, m.id) > (%s, %s), t.status = 'at_limit',"
+            " t.status = 'running' AND t.stop_requested_at IS NOT NULL FROM tasks t"
             " LEFT JOIN messages m ON m.id = t.request_message_id"
             " WHERE t.conversation_id = %s AND t.thread_ref = %s AND t.status = ANY(%s)"
             # A worker that is just ending the task, or putting it down to wait, is waited
@@ -329,9 +415,11 @@ class Triage:
             " ORDER BY t.id DESC LIMIT 1 FOR NO KEY UPDATE OF t",
             (row.sent_at, row.id, *where, [str(one) for one in UNFINISHED]),
         )
-        (task, earlier) = await found.fetchone() or (None, False)
+        row_found = await found.fetchone()
+        (task, earlier, at_limit, stopping) = row_found or (None, False, False, False)
         found = await connection.execute(
-            "SELECT body, triage, sender_key, (sent_at, id) < (%s, %s) FROM messages"
+            "SELECT body, triage, sender_key, (sent_at, id) < (%s, %s), mentions_mindo"
+            " FROM messages"
             " WHERE conversation_id = %s AND coalesce(thread_ref, external_id) = %s"
             " AND direction = 'in' AND id <> %s ORDER BY sent_at, id",
             (row.sent_at, row.id, *where, row.id),
@@ -339,11 +427,20 @@ class Triage:
         others = await found.fetchall()
         before = [
             str(body)
-            for body, _, sender, first in others
+            for body, _, sender, first, _ in others
             if body and first and sender in self._may_ask
         ]
-        asked = any(triage == "unsure" for _, triage, _, _ in others)
-        return _Thread(task, bool(earlier), asked, tuple(before[-5:]))
+        asked = any(triage == "unsure" for _, triage, _, _, _ in others)
+        may = {row.sender, *self._may_approve}
+        called_off = any(
+            not first
+            and triage != "pending"
+            and sender in may
+            and is_all(str(body or ""), self._stop_words, mentions)
+            for body, triage, sender, first, mentions in others
+        )
+        told = tuple(before[-5:])
+        return _Thread(task, bool(earlier), asked, told, bool(at_limit), bool(stopping), called_off)
 
     async def sort_due(self) -> int:
         """Ask the LLM about the messages that wait for it, once around. Gives how many were
@@ -354,6 +451,8 @@ class Triage:
     async def _sort(self, row: _Row) -> int:
         async with self._store.transaction() as connection:
             thread = await self._look(connection, row)
+            if thread is not None and self._comes_after(row, thread):
+                return 0
             if thread is None or await self._decide(connection, row, thread):
                 return self._is_sorted(row)
         if time.monotonic() < self._llm_from:
@@ -379,11 +478,14 @@ class Triage:
             await self._note_llm("ok", None)
         async with self._store.transaction() as connection:
             thread = await self._look(connection, row)  # much may have happened meanwhile
+            if thread is not None and self._comes_after(row, thread):
+                return 0
             if thread is None or await self._decide(connection, row, thread):
                 return self._is_sorted(row)
             if verdict == "request":
-                await self._accept(connection, row, thread)
+                # Said first: what else waits in the thread is answered as it is taken on.
                 await self._say(connection, row, messages.understood(summary or row.body))
+                await self._accept(connection, row, thread)
             elif verdict == "not_request":
                 await self._store.sort_message_in(connection, row.id, "not_request")
             elif verdict == "unsure" and thread.asked:
@@ -460,6 +562,12 @@ class Triage:
             earlier = (other.sent_at, other.id) < (row.sent_at, row.id)
             await self._decide(connection, other, replace(thread, task=int(task), earlier=earlier))
             self._is_sorted(other)
+            found = await connection.execute(
+                "SELECT status = ANY(%s) FROM tasks WHERE id = %s",
+                ([str(one) for one in UNFINISHED], int(task)),
+            )
+            if not (await found.fetchone() or (False,))[0]:
+                break  # it was called off: what was written after that is something new
 
     async def _say(self, connection: psycopg.AsyncConnection, row: _Row, text: str) -> None:
         await outbox.put(connection, self._redactor, row.conversation_id, text, thread=row.thread)

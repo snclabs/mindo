@@ -26,6 +26,11 @@ class Unsuccessful(dict[str, Any]):
     the tool knows that for certain; nobody is to guess it from the words."""
 
 
+class MaybeDone(Unsuccessful):
+    """The same, where the tool cannot tell: what it was to change may have been changed all
+    the same. No answer came, or one that says nothing of it."""
+
+
 @dataclass(frozen=True)
 class Found:
     """What became of a call that was cut off in the middle, as its target tells. One that
@@ -70,6 +75,10 @@ class Tool:
     rule: Rule | None = None
     redactor: Redactor | None = None
     find: Find | None = None
+    # Whether it may be cut off when somebody wants the task to stop, though it changes
+    # something: what that is stays with mindo, where it can be looked at. A call that only
+    # reads may always be.
+    interruptible: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,3 +95,4 @@ class Outcome:
     what: str | None = None
     reversible: Reversible | None = None
     worked: bool = False  # whether the tool ran, and got done what it was called for
+    maybe_done: bool = False  # whether it may have changed something though it did not work

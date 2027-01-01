@@ -14,13 +14,14 @@ from typing import Any
 
 import psycopg
 
-from mindo import messages
+from mindo import messages, progress
+from mindo.config.model import Limits
 from mindo.journal import Journal, NeedsApproval, Steered, result_numbers
 from mindo.llm import LlmClient, LlmRejected, LlmUnavailable, Message, Reply, ToolSpec
 from mindo.llm.calls import reply_problem
 from mindo.messengers import outbox
 from mindo.prompt import instructions
-from mindo.queue import Lease, LeaseLost
+from mindo.queue import Lease, LeaseLost, Stopped
 from mindo.redact import Redactor
 from mindo.sandbox import Workspace, Workspaces
 from mindo.store import Event, Store, StoreError, storable
@@ -143,6 +144,13 @@ class _Standing:
     plan: dict[str, Any] | None
     criteria: tuple[str, ...]
     failed_checks: int
+    stop: bool
+    steps: int  # all that it has used
+    seconds: float
+    tokens: int
+    steps_before: int  # of that what was used when it was let go on after a limit
+    seconds_before: float
+    tokens_before: int
 
 
 class TaskContext:
@@ -213,6 +221,7 @@ class _Work:
         self._lease = lease
         self._standing: _Standing
         self._longest = _LONGEST_CONVERSATION
+        self._wait = agent.first_wait
         self.context = TaskContext(lease.task, self._open)
         self._journal = Journal(
             lease,
@@ -229,6 +238,8 @@ class _Work:
                 "give_up": self._give_up,
             },
             hold_back=lambda: _NO_PLAN if self._standing.plan is None else None,
+            question_hours=agent.limits.question_hours,
+            look_out=agent.look_out,
         )
 
     async def _open(self) -> Workspace:
@@ -242,27 +253,72 @@ class _Work:
         async with self._agent.store.transaction() as connection:
             found = await connection.execute(
                 "SELECT created_at, conversation_id, thread_ref, plan, done_criteria,"
-                " verify_failures FROM tasks WHERE id = %s",
+                " verify_failures, stop_requested_at IS NOT NULL, steps_used, active_seconds"
+                " + greatest(0, extract(epoch FROM clock_timestamp() - counted_at))::float8,"
+                " tokens_used, steps_before, seconds_before, tokens_before"
+                " FROM tasks WHERE id = %s",
                 (self._lease.task,),
             )
             row = await found.fetchone()
         if row is None:
             raise LeaseLost(f"task {self._lease.task} is gone")
-        self._standing = _Standing(row[0], row[1], row[2], row[3], tuple(row[4] or ()), row[5])
+        self._standing = _Standing(row[0], row[1], row[2], row[3], tuple(row[4] or ()), *row[5:])
 
     async def go(self) -> None:
         """Until the task is over, or waits for somebody."""
+        try:
+            await self._go()
+        except Stopped:
+            await self.stop()
+
+    async def _go(self) -> None:
         while True:
             await self._look()
+            if self._standing.stop:
+                raise Stopped
             came = await self._journal.go_on()
             if came in ("asked", "over"):
                 return
             if isinstance(came, NeedsApproval):
                 await self._journal.refuse(came.call, "No approval can be asked for here yet.")
-            elif await self._is_idle():
+            elif await self._is_idle() or await self._is_at_limit():
                 return
             else:
-                await self._journal.replied(await self._next())
+                reply = await self._journal.unless_stopped(self._next())
+                if reply is not None:
+                    await self._journal.replied(reply)
+
+    async def stop(self) -> None:
+        """Somebody wants it to stop: call the task off, and say what was done of it."""
+        async with self._lease.transaction() as connection:
+            await self._lease.record_in(connection, "stopped", "mindo", {})
+            so_far = await progress.so_far(connection, self._lease.task)
+            await self._say(connection, messages.stopped(so_far))
+            await self._lease.move_in(connection, TaskStatus.CANCELLED)
+
+    async def _is_at_limit(self) -> bool:
+        """Whether the task has used up what it may. Then it waits for somebody to say
+        whether it is to go on. What a reply has asked for was done before this."""
+        limits, now = self._agent.limits, self._standing
+        used = [
+            (now.steps - now.steps_before, limits.task_steps, messages.steps(now.steps)),
+            (
+                now.seconds - now.seconds_before,
+                limits.task_minutes * 60,
+                messages.minutes(now.seconds),
+            ),
+            (now.tokens - now.tokens_before, limits.task_tokens, messages.tokens(now.tokens)),
+        ]
+        over = [what for value, most, what in used if value >= most]
+        if not over:
+            return False
+        async with self._lease.transaction() as connection:
+            so_far = await progress.so_far(connection, self._lease.task)
+            text = messages.at_limit(", ".join(over), so_far, limits.question_hours)
+            await self._lease.record_in(connection, "limit", "mindo", {"text": text})
+            await self._say(connection, text)
+            await self._lease.move_in(connection, TaskStatus.AT_LIMIT)
+        return True
 
     async def _is_idle(self) -> bool:
         """See to replies that do nothing. Gives True when there were too many of them, and
@@ -286,21 +342,23 @@ class _Work:
     def _short(self, text: str) -> str:
         return " ".join(self._agent.redactor.head(text, 300).split())
 
-    async def _next(self) -> Reply:
-        """What the LLM wants to be done next. While it is away it is waited for."""
-        wait = self._agent.first_wait
+    async def _next(self) -> Reply | None:
+        """What the LLM wants to be done next; None when it is away and was waited for."""
         while True:
             said = [
                 Message("system", instructions(self._lease.task, self._standing.created_at)),
                 *fitted(self._journal.conversation(), self._longest),
             ]
             try:
-                return await self._agent.llm.chat(said, self._agent.registry.specs())
+                reply = await self._agent.llm.chat(said, self._agent.registry.specs())
+                self._wait = self._agent.first_wait
+                return reply
             except LlmUnavailable as error:
                 _LOG.warning("task %s waits for the LLM: %s", self._lease.task, error)
-                await asyncio.sleep(max(wait, min(error.retry_after or 0.0, _LONGEST_WAIT)))
-                wait = min(wait * 2, _LONGEST_WAIT)
-                await self._journal.read()  # somebody may have written meanwhile
+                asked = min(error.retry_after or 0.0, _LONGEST_WAIT)
+                await asyncio.sleep(max(self._wait, asked))
+                self._wait = min(self._wait * 2, _LONGEST_WAIT)
+                return None
             except LlmRejected:
                 # Most often there is too much of it; with less it may be taken.
                 if self._longest <= _SHORTEST_CONVERSATION:
@@ -367,7 +425,8 @@ class _Work:
             return Steered("refused", why)
 
         async def ask(connection: psycopg.AsyncConnection) -> None:
-            await self._say(connection, messages.a_question(given["question"]))
+            hours = self._agent.limits.question_hours
+            await self._say(connection, messages.a_question(given["question"], hours))
 
         said = "It was asked. The answer comes below."
         return Steered("done", said, ask, TaskStatus.WAITING_ANSWER)
@@ -414,7 +473,8 @@ class _Work:
                     continue
                 unseen = unseen or result.id > self._journal.seen
                 # What nobody could tell, somebody has looked at and told.
-                told = result.payload["status"] == "unknown" and any(
+                unsure = result.payload["status"] == "unknown" or result.payload.get("maybe_done")
+                told = unsure and any(
                     result.id < answer <= self._journal.seen for answer in answers
                 )
                 if not result.payload.get("worked") and not told:
@@ -466,15 +526,9 @@ class _Work:
 
     async def _fail(self, why: str) -> None:
         """End the task, as mindo itself cannot go on with it."""
-        plan = self._standing.plan
-        done = [one["text"] for one in plan["steps"] if one["state"] == "done"] if plan else []
-        changed: dict[str, int] = {}
-        for event in await self._journal.read():
-            if event.kind == "intent" and event.payload["changes"]:
-                changed[event.payload["tool"]] = changed.get(event.payload["tool"], 0) + 1
-        so_far = messages.so_far(done, changed)
         async with self._lease.transaction() as connection:
             await self._lease.record_in(connection, "failed", "mindo", {"text": why})
+            so_far = await progress.so_far(connection, self._lease.task)
             await self._say(connection, messages.failed(so_far, why, None))
             await self._lease.move_in(connection, TaskStatus.FAILED)
 
@@ -510,9 +564,11 @@ class Agent:
         llm: LlmClient,
         workspaces: Workspaces | None = None,
         *,
+        limits: Limits | None = None,
         image: str = "mindo-sandbox",
         pause: float = 1.0,
         first_wait: float = 5.0,
+        look_out: float = 2.0,
     ) -> None:
         """The tools in STEERING have to be in the registry."""
         self.store = store
@@ -520,9 +576,11 @@ class Agent:
         self.redactor = redactor
         self.llm = llm
         self.workspaces = workspaces
+        self.limits = limits or Limits()
         self.image = image
         self.pause = pause
         self.first_wait = first_wait
+        self.look_out = look_out
 
     async def work(self, lease: Lease) -> None:
         """Take a task on, until it is over, waits for somebody, or is not ours any more."""
@@ -534,7 +592,10 @@ class Agent:
                 except LeaseLost:
                     raise
                 except Exception as error:
-                    await work.trouble(error)
+                    try:
+                        await work.trouble(error)
+                    except Stopped:
+                        await work.stop()
         except LeaseLost as error:
             _LOG.warning("%s", error)
         except StoreError as error:

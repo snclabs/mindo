@@ -88,7 +88,10 @@ async def test_ac_008_8_reply_goes_to_the_task_and_an_answer_wakes_it(
     await world.triage.accept_due()
 
     assert len(await world.tasks()) == 1
-    assert await heard(world, task) == [("reply", "이번 달 것만")]
+    entries = await heard(world, task)
+    assert entries[0] == ("reply", "이번 달 것만")
+    # Only at a limit mindo has something to ask once more.
+    assert [kind for kind, _ in entries[1:]] == (["limit"] if before == "at_limit" else [])
     assert await status_of(world, task) == after
     assert world.llm.received == 0
 

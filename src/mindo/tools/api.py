@@ -23,7 +23,7 @@ from mindo import __version__
 from mindo.config.model import Api, ApiAuth
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Tool, Unsuccessful
+from mindo.tools.base import MaybeDone, Tool, Unsuccessful
 from mindo.tools.policy import registered_class
 
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
@@ -425,6 +425,16 @@ def _answer(status: int, headers: httpx.Headers, raw: bytes) -> dict[str, Any]:
     return {"status": status, "body": f"({len(raw)} bytes of {said})"}
 
 
+def _judged(status: int, answer: dict[str, Any], sent_on: bool) -> dict[str, Any]:
+    """The answer, marked with whether the call got done what it was for. That nothing was
+    done is only certain when the call itself was turned down: not when it was taken, and
+    what was turned down is the look at what came of it."""
+    if 200 <= status < 300:
+        return answer
+    turned_down = 400 <= status < 500 and status != httpx.codes.REQUEST_TIMEOUT
+    return Unsuccessful(answer) if turned_down and not sent_on else MaybeDone(answer)
+
+
 def _said(error: Exception) -> str:
     """An error in a sentence: its kind, and what it says if it says anything."""
     words = str(error).strip().rstrip(".")
@@ -486,6 +496,7 @@ class _Caller:
 
     async def _follow(self, method: str, url: httpx.URL, content: bytes | None) -> dict[str, Any]:
         inside = True
+        sent_on = False  # whether what was to be changed was taken, and only a look is left
         for _ in range(_MOST_REDIRECTS + 1):
             # Once a redirect has led out of the registered address, the key stays off:
             # whoever is out there could send the call back in to a path of their choosing.
@@ -499,20 +510,25 @@ class _Caller:
             status, answered, raw = await self._exchange(request)
             location = answered.get("location")
             if status not in _REDIRECTS or not location:
-                return _answer(status, answered, raw)
+                return _judged(status, _answer(status, answered, raw), sent_on)
             url = url.join(location)
             if url.scheme not in _PORTS or not url.host:
                 # A file, or anything else that is not a web address, is not gone to.
-                return {"error": "redirects", "detail": "redirected to what is not a web address."}
+                detail = "redirected to what is not a web address."
+                return MaybeDone({"error": "redirects", "detail": detail})
             if not self._same_origin(url):
                 # Whoever answers for the API could have mindo read what only mindo can
                 # reach, an address of the network it runs in, and get it to the LLM.
                 detail = "redirected to another host, port or scheme. That was not followed."
-                return {"status": status, "redirected_to": str(url), "detail": detail}
+                return MaybeDone({"status": status, "redirected_to": str(url), "detail": detail})
+            # These two have the same call made there, as it was not taken here. Any other
+            # may come when what was asked for is done.
+            sent_on = sent_on or status not in (307, 308)
             # As a browser does: after "see other", and after a POST that was moved, look.
             if status == 303 or (status in (301, 302) and method == "POST"):
                 method, content = ("HEAD" if method == "HEAD" else "GET"), None
-        return {"error": "redirects", "detail": f"redirected more than {_MOST_REDIRECTS} times."}
+        detail = f"redirected more than {_MOST_REDIRECTS} times."
+        return MaybeDone({"error": "redirects", "detail": detail})
 
     async def call(self, endpoint: _Endpoint, arguments: Mapping[str, Any]) -> dict[str, Any]:
         """Call the endpoint. Whatever comes of it is given back, not raised.
@@ -524,11 +540,13 @@ class _Caller:
         for name in _VARIABLE.findall(endpoint.path):
             part = _one_part(given.get(name) if isinstance(given, Mapping) else None)
             if part is None:
-                return {
-                    "error": "arguments",
-                    "detail": f"path.{name} must be text or a whole number that is one part"
-                    ' of a path: not empty, not "." or "..", and without "/" or a backslash',
-                }
+                return Unsuccessful(
+                    {
+                        "error": "arguments",
+                        "detail": f"path.{name} must be text or a whole number that is one part"
+                        ' of a path: not empty, not "." or "..", and without "/" or a backslash',
+                    }
+                )
             parts[name] = part
         try:
             path = self._prefix + _VARIABLE.sub(lambda found: parts[found.group(1)], endpoint.path)
@@ -542,7 +560,7 @@ class _Caller:
                 content = body.encode("utf-8", "surrogatepass")
         except Exception as error:
             detail = f"the call cannot be put together ({type(error).__name__})"
-            return {"error": "arguments", "detail": detail}
+            return Unsuccessful({"error": "arguments", "detail": detail})
         changes = endpoint.method not in ("GET", "HEAD")
         unsure = " The call may have been carried out all the same." if changes else ""
         result: dict[str, Any]
@@ -550,11 +568,12 @@ class _Caller:
             async with asyncio.timeout(_SECONDS):
                 result = await self._follow(endpoint.method, url, content)
         except (TimeoutError, httpx.TimeoutException) as error:
-            result = {"error": "timeout", "detail": _said(error)}
+            result = MaybeDone({"error": "timeout", "detail": _said(error)})
         except _TooLong:
-            result = {"error": "too_long", "detail": "the answer is longer than can be read."}
+            detail = "the answer is longer than can be read."
+            result = MaybeDone({"error": "too_long", "detail": detail})
         except Exception as error:
-            result = {"error": "network", "detail": _said(error)}
+            result = MaybeDone({"error": "network", "detail": _said(error)})
         if "error" in result:
             result["detail"] += unsure
         return result
@@ -630,10 +649,7 @@ def api_tools(
         async def run(
             arguments: Mapping[str, Any], context: Any, endpoint: _Endpoint = endpoint
         ) -> Any:
-            came = await caller.call(endpoint, arguments)
-            # The keys at the top are those given here, whatever the API has answered.
-            good = 200 <= came.get("status", 0) < 300
-            return came if good else Unsuccessful(came)
+            return await caller.call(endpoint, arguments)
 
         spec = ToolSpec(f"api.{api.name}.{endpoint.key}", endpoint.description, endpoint.parameters)
         tools.append(Tool(spec, action_class, run, reversible, redactor=caller.own))

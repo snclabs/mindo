@@ -73,7 +73,15 @@ class Work(World):
         self.agent = self.an_agent()
 
     def an_agent(self) -> Agent:
-        return Agent(self.store, self.registry, HIDING, self.client, pause=0.01, first_wait=0.01)
+        return Agent(
+            self.store,
+            self.registry,
+            HIDING,
+            self.client,
+            pause=0.01,
+            first_wait=0.01,
+            look_out=0.05,
+        )
 
     async def asked(self, body: str = "@mindo 주문을 세어 줘", **more: Any) -> str:
         number = await self.comes(body, **({"mentions_mindo": True} | more))
@@ -175,9 +183,9 @@ async def test_ac_008_4_one_question_at_a_time_and_then_it_goes_on(world: Work) 
     thread = await world.asked()
     world.calls(("ask", {"question": "어느 달이요?"}), ("ask", {"question": "누구 것이요?"}))
     await world.work()
-    assert [text for _, text in await world.said()] == [
-        "어느 달이요?\n(이 스레드에 답해 주시면 이어서 하겠습니다.)"
-    ]
+    ((_, text),) = await world.said()
+    assert text.splitlines()[0] == "어느 달이요?"
+    assert "24시간 안에 답이 없으면 취소합니다" in text
     assert await world.status() == "waiting_answer"
     assert [status for status, _ in await world.results()] == ["done", "not_begun"]
     assert not await world.work()

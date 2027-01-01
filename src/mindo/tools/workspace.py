@@ -76,6 +76,7 @@ def workspace_tools(workspace_of: Callable[[Any], Awaitable[Workspace]]) -> list
             "write",
             run,
             find=what_became,
+            interruptible=True,
         ),
         Tool(
             ToolSpec(
@@ -95,6 +96,7 @@ def workspace_tools(workspace_of: Callable[[Any], Awaitable[Workspace]]) -> list
             "write",
             write,
             find=what_became,
+            interruptible=True,
         ),
         Tool(
             ToolSpec(

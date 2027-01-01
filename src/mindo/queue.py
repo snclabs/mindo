@@ -40,6 +40,10 @@ class LeaseLost(Exception):
     """The task is not this worker's any more: another one may be at work on it."""
 
 
+class Stopped(Exception):
+    """Somebody wants the task to stop: nothing more is begun, and it ends with that."""
+
+
 class Lease:
     """A task, for as long as one worker has it."""
 
@@ -140,15 +144,28 @@ class Lease:
 
     async def move_in(self, connection: psycopg.AsyncConnection, status: TaskStatus) -> None:
         """The task waits for somebody, or is at its end: its place is free. To be called in
-        a transaction of this lease, along with what is said about it."""
+        a transaction of this lease, along with what is said about it. Raises Stopped when
+        somebody wants the task to stop: it can only be called off then."""
         if status is TaskStatus.RUNNING:
             raise ValueError("a task that is worked on keeps its lease")
+        if status is not TaskStatus.CANCELLED:
+            await self.look_for_stop_in(connection)
         await connection.execute(
             f"UPDATE tasks SET {_COUNT_TIME}, status = %s, lease_owner = NULL,"  # noqa: S608
             " lease_until = NULL, updated_at = clock_timestamp() WHERE id = %s",
             (str(status), self.task),
         )
         self._giving_up.add(connection)
+
+    async def look_for_stop_in(self, connection: psycopg.AsyncConnection) -> None:
+        """Raises Stopped when somebody wants the task to stop. Whoever says so locks the
+        row of the task, as a transaction of the lease does: what is done in this one was
+        done before, or not at all."""
+        found = await connection.execute(
+            "SELECT stop_requested_at IS NOT NULL FROM tasks WHERE id = %s", (self.task,)
+        )
+        if (await found.fetchone() or (False,))[0]:
+            raise Stopped
 
     async def move(self, status: TaskStatus) -> None:
         async with self.transaction() as connection:

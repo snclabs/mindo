@@ -14,7 +14,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -23,7 +23,7 @@ import psycopg
 from mindo import messages
 from mindo.llm import Checked, Message, Reply, ToolCall, check_calls
 from mindo.messengers import outbox
-from mindo.queue import Lease, LeaseLost
+from mindo.queue import Lease, LeaseLost, Stopped
 from mindo.redact import Redactor
 from mindo.store import Event, StoreError
 from mindo.tasks import WAITING, TaskStatus
@@ -163,7 +163,10 @@ def _result_as_shown(event: Event, number: str) -> str:
     nobody could know who wrote it, so that it cannot pretend to end and go on as mindo."""
     payload = event.payload
     failed = payload.get("material") and payload["status"] == "done" and not payload["worked"]
-    head = f"{number} ({'did not work' if failed else payload['status']})"
+    how = "did not work" if failed else payload["status"]
+    if payload.get("maybe_done"):
+        how += ", but may have been carried out all the same"
+    head = f"{number} ({how})"
     if not payload.get("material"):
         return f"{head}: {payload['content']}"
     mark = payload["key"][:12]
@@ -225,6 +228,8 @@ class Journal:
         look_seconds: float = 30.0,
         steers: Mapping[str, Steer] | None = None,
         hold_back: Callable[[], str | None] = lambda: None,
+        question_hours: int = 24,
+        look_out: float = 2.0,
     ) -> None:
         """steers are the calls with which the LLM steers the task, by their names; their
         tools are in the registry too, which never runs them. hold_back says why nothing
@@ -237,6 +242,8 @@ class Journal:
         self._look_seconds = look_seconds
         self._steers = dict(steers or {})
         self._hold_back = hold_back
+        self._question_hours = question_hours
+        self._look_out = look_out  # how often it is looked whether somebody says stop
         self._events: list[Event] = []
         self._shown = 0  # up to which entry the LLM has been shown the journal
 
@@ -292,6 +299,29 @@ class Journal:
 
         await self._patiently(write)
         await self._patiently(read)
+
+    async def unless_stopped[T](
+        self, work: Coroutine[Any, Any, T], may_leave: Callable[[], bool] = lambda: True
+    ) -> T:
+        """Waits for something until somebody says stop: then it is left, if it may be."""
+        running = asyncio.create_task(work)
+        try:
+            while True:
+                done, _ = await asyncio.wait([running], timeout=self._look_out)
+                if done:
+                    return running.result()
+                try:
+                    async with self._lease.transaction() as connection:
+                        await self._lease.look_for_stop_in(connection)
+                except StoreError as error:
+                    _LOG.warning("task %s: %s", self._lease.task, error)
+                except Stopped:
+                    if may_leave():  # as it is now: a moment ago it may have been otherwise
+                        raise
+        finally:
+            if not running.done():
+                running.cancel()
+                await asyncio.wait([running])
 
     async def note(self, text: str) -> None:
         """Something mindo tells the LLM."""
@@ -356,7 +386,7 @@ class Journal:
 
         What may change something is not begun on a reply that was given before the LLM had
         seen all that people have written: it may be told to leave it. What an approver has
-        approved is.
+        approved is. Raises Stopped when somebody wants the task to stop.
         """
         await self.read()
         last, after = self._last_reply()
@@ -402,6 +432,7 @@ class Journal:
         moves_to = steered.moves_to
 
         async def along(connection: psycopg.AsyncConnection) -> dict[str, Any]:
+            await self._lease.look_for_stop_in(connection)
             if moves_to is not None:  # it may be told something that changes its mind
                 await self._look_for_words(connection, reply)
             if steered.also is not None:
@@ -447,6 +478,7 @@ class Journal:
             await self._result(call, "refused", _TOO_MUCH)
             return None
         action: int | None = None
+        may_leave = True  # until it changes something
 
         def may_change() -> None:
             why = self._hold_back()
@@ -454,11 +486,14 @@ class Journal:
                 raise _HeldBack(why)
 
         async def begin(begun: Begun) -> None:
+            nonlocal may_leave
             if begun.changes:
                 may_change()
+                may_leave = self._registry.interruptible(call.name)
 
             async def note_action(connection: psycopg.AsyncConnection) -> dict[str, Any]:
                 nonlocal action
+                await self._lease.look_for_stop_in(connection)
                 if begun.changes:
                     if approved is None:
                         await self._look_for_words(connection, reply)
@@ -480,10 +515,11 @@ class Journal:
             async with self._lease.transaction() as connection:
                 await self._look_for_words(connection, reply)
 
+        running = self._registry.call(
+            call.name, arguments, context=self._context, approved=approved, begin=begin
+        )
         try:
-            outcome = await self._registry.call(
-                call.name, arguments, context=self._context, approved=approved, begin=begin
-            )
+            outcome = await self.unless_stopped(running, lambda: may_leave)
             if outcome.status == "needs_approval":
                 may_change()
                 await self._patiently(unseen)
@@ -496,7 +532,13 @@ class Journal:
             return None
         material = outcome.status in ("done", "failed")
         await self._result(
-            call, outcome.status, outcome.content, action, material=material, worked=outcome.worked
+            call,
+            outcome.status,
+            outcome.content,
+            action,
+            material=material,
+            worked=outcome.worked,
+            maybe_done=outcome.maybe_done,
         )
         return None
 
@@ -509,10 +551,13 @@ class Journal:
         *,
         material: bool = False,
         worked: bool = False,
+        maybe_done: bool = False,
     ) -> None:
         result: dict[str, Any] = {"call": call.id, "status": status, "content": content}
         if material:
             result |= {"material": True, "worked": worked}
+        if maybe_done:
+            result["maybe_done"] = True
 
         async def end_action(connection: psycopg.AsyncConnection) -> dict[str, Any]:
             if action is not None:
@@ -561,10 +606,11 @@ class Journal:
         return Found("unknown")
 
     async def _ask(self, call: ToolCall, intent: Event, later: Sequence[ToolCall]) -> None:
-        text = messages.was_it_done(intent.payload["what"])
+        text = messages.was_it_done(intent.payload["what"], self._question_hours)
         result = {"call": call.id, "status": "unknown", "content": _NOT_KNOWN}
 
         async def ask(connection: psycopg.AsyncConnection) -> dict[str, Any]:
+            await self._lease.look_for_stop_in(connection)
             await self._lease.end_action_in(connection, intent.payload["action"], result)
             await self._lease.record_in(connection, "result", "mindo", result | {"key": "-"})
             for one in later:  # they were meant for when this one had gone well

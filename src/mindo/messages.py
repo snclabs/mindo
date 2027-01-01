@@ -80,12 +80,13 @@ def in_line(place: int) -> str:
     )
 
 
-def was_it_done(what: str) -> str:
+def was_it_done(what: str, hours: int) -> str:
     return (
         "일하는 중에 mindo 가 중단되어, 아래 일이 실제로 됐는지 확인하지 못했습니다."
         " 두 번 하지 않으려고 멈췄습니다.\n"
         f"> {what}\n"
         "확인해서 이 스레드에 알려 주세요. 되지 않았다면 다시 할지도 함께 적어 주세요."
+        f" {hours}시간 안에 답이 없으면 취소합니다."
     )
 
 
@@ -138,8 +139,9 @@ def the_plan(goal: str, criteria: list[str], steps: list[str]) -> str:
     )
 
 
-def a_question(question: str) -> str:
-    return f"{question}\n(이 스레드에 답해 주시면 이어서 하겠습니다.)"
+def a_question(question: str, hours: int) -> str:
+    how = f"이 스레드에 답해 주시면 이어서 하겠습니다. {hours}시간 안에 답이 없으면 취소합니다."
+    return f"{question}\n({how})"
 
 
 def finished(report: str, checked: list[tuple[str, str]]) -> str:
@@ -161,11 +163,17 @@ def not_shown_to_be_done(report: str, lacking: list[str]) -> str:
     )
 
 
-def so_far(done: list[str], changed: dict[str, int]) -> str:
+def so_far(
+    done: list[str], changed: dict[str, int], failed: dict[str, int], unknown: dict[str, int]
+) -> str:
     said = ", ".join(done) if done else "끝낸 단계가 없습니다."
     if changed:
         calls = ", ".join(f"{name} {count}번" for name, count in changed.items())
-        said += f" 이미 실행한 것: {calls}"
+        said += f" 이미 실행한 것: {calls}."
+    if failed:
+        said += f" 해 보았으나 안 된 것: {', '.join(failed)}."
+    if unknown:
+        said += f" 됐는지 확인하지 못한 것: {', '.join(unknown)}."
     return said
 
 
@@ -175,3 +183,57 @@ def llm_does_nothing(said: str) -> str:
 
 def mindo_is_in_trouble(error: str) -> str:
     return f"mindo 안에서 오류가 났습니다: {error}"
+
+
+def will_stop() -> str:
+    return "멈추겠습니다. 이미 시작한 것만 마치고, 그때까지 한 일을 알리겠습니다."
+
+
+def stopped(so_far: str) -> str:
+    return f"멈췄습니다. 한 일: {so_far}"
+
+
+def no_right_to_stop() -> str:
+    return (
+        "이 작업을 멈추거나 계속하게 할 권한이 없습니다. 요청한 사람이나 승인자가 할 수 있습니다."
+    )
+
+
+def will_not_begin() -> str:
+    return "앞에 남기신 글의 일은 시작하지 않겠습니다."
+
+
+def which_to_stop() -> str:
+    return "어느 작업인지 알 수 없습니다. 멈출 작업의 스레드에 적어 주세요."
+
+
+def nobody_answered(hours: int, so_far: str) -> str:
+    return f"{hours}시간 동안 답이 없어 작업을 취소했습니다. 한 일: {so_far}"
+
+
+def at_limit(what: str, so_far: str, hours: int) -> str:
+    return (
+        f"작업 한도에 닿아 멈췄습니다(지금까지 {what}). 한 일: {so_far}\n"
+        "이어서 할까요? '계속' 또는 '그만'으로 답해 주세요."
+        f" {hours}시간 안에 답이 없으면 취소합니다."
+    )
+
+
+def go_on_or_stop() -> str:
+    return "'계속' 또는 '그만'으로 답해 주세요. 남긴 글은 이어서 할 때 함께 보겠습니다."
+
+
+def going_on() -> str:
+    return "이어서 하겠습니다."
+
+
+def steps(count: int) -> str:
+    return f"단계 {count}개"
+
+
+def minutes(seconds: float) -> str:
+    return f"{int(seconds // 60)}분"
+
+
+def tokens(count: int) -> str:
+    return f"LLM 토큰 {count:,}개"

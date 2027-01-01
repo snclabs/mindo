@@ -381,6 +381,22 @@ class Store:
             {"number": number, "triage": triage, "task": task},
         )
 
+    async def leave_waiting_in(
+        self, connection: psycopg.AsyncConnection, number: int, senders: list[str]
+    ) -> bool:
+        """What these people have written in the thread of a message before it, and what was
+        not judged yet, asks for nothing any more. Gives whether there was any of that."""
+        found = await connection.execute(
+            "UPDATE messages m SET triage = 'n/a' FROM messages last WHERE last.id = %s"
+            " AND m.conversation_id = last.conversation_id AND m.direction = 'in'"
+            " AND coalesce(m.thread_ref, m.external_id)"
+            " = coalesce(last.thread_ref, last.external_id) AND m.triage = 'pending'"
+            " AND (m.sent_at, m.id) < (last.sent_at, last.id) AND m.sender_key = ANY(%s)"
+            " RETURNING m.id",
+            (number, senders),
+        )
+        return bool(await found.fetchall())
+
     async def acknowledge_message_in(
         self, connection: psycopg.AsyncConnection, number: int
     ) -> None:

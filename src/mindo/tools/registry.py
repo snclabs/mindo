@@ -7,7 +7,7 @@ from typing import Any
 
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Begin, Begun, Found, Outcome, Tool, Unsuccessful
+from mindo.tools.base import Begin, Begun, Found, MaybeDone, Outcome, Tool, Unsuccessful
 from mindo.tools.policy import as_written, class_of, describe, fingerprint
 
 _FORBIDDEN = "This action is forbidden here. It is not done, with or without approval."
@@ -139,13 +139,22 @@ class Registry:
             if inspect.isawaitable(result):
                 result = await result
         except Exception as error:
-            return Outcome("failed", self._failure(error, redactor))
+            # How far it got nobody knows; but where what it changes stays here, it can be seen.
+            maybe = action_class != "read" and not tool.interruptible
+            return Outcome("failed", self._failure(error, redactor), maybe_done=maybe)
         try:
             shown = self._shown(result, redactor)
         except Exception:
             # The tool has done its work. Calling that a failure would have it done again.
             shown = _NOT_SHOWN
-        return Outcome("done", shown, worked=not isinstance(result, Unsuccessful))
+        worked = not isinstance(result, Unsuccessful)
+        maybe = action_class != "read" and isinstance(result, MaybeDone)
+        return Outcome("done", shown, worked=worked, maybe_done=maybe)
+
+    def interruptible(self, name: str) -> bool:
+        """Whether a call that changes something may be cut off in the middle of it."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.interruptible
 
     def _redactor_of(self, tool: Tool) -> Redactor:
         return self.redactor if tool.redactor is None else self._joined[tool.redactor]
