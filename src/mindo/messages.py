@@ -1,6 +1,14 @@
 """What mindo says in its own words, in one place. What an LLM writes is not here."""
 
+from mindo.tasks import TaskStatus
+
 _NAMES = {"api": "API", "web": "웹 화면", "desktop": "앱 화면"}
+_STATES = {
+    TaskStatus.RUNNING: "진행 중입니다",
+    TaskStatus.WAITING_ANSWER: "질문의 답을 기다리고 있습니다",
+    TaskStatus.WAITING_APPROVAL: "승인을 기다리고 있습니다",
+    TaskStatus.AT_LIMIT: "작업 한도에 닿아 멈춰 있습니다",
+}
 
 
 def way(mode: str) -> str:
@@ -78,3 +86,38 @@ def was_it_done(what: str) -> str:
         f"> {what}\n"
         "확인해서 이 스레드에 알려 주세요. 되지 않았다면 다시 할지도 함께 적어 주세요."
     )
+
+
+def state_of(status: TaskStatus, place: int | None) -> str:
+    """A status in words; place is that in the line of those that wait for their turn."""
+    if status is TaskStatus.QUEUED:
+        return f"차례를 기다리고 있습니다(대기 순서는 {place or 1}번째)"
+    return _STATES.get(status, str(status))
+
+
+def nothing_under_way() -> str:
+    return "지금 진행 중인 작업이 없습니다."
+
+
+def how_it_stands(
+    task: int, state: str, doing: list[str], left: list[str], *, planned: bool
+) -> str:
+    lines = [f"작업 {task}: {state}"]
+    lines += [f"지금: {step}" for step in doing]
+    if left:
+        lines += ["남은 계획:", *(f"- {step}" for step in left)]
+    elif not planned:
+        lines.append("아직 계획을 세우는 중입니다.")
+    return "\n".join(lines)
+
+
+def task_line(task: int, state: str, title: str | None) -> str:
+    about = f" — {title}" if title else ""
+    return f"- 작업 {task}{' (다른 대화에서 요청)' if title is None else ''}: {state}{about}"
+
+
+def under_way(lines: list[str], more: int) -> str:
+    said = ["진행 중인 작업입니다.", *lines]
+    if more > 0:
+        said.append(f"그 밖에 {more}개 더 있습니다.")
+    return "\n".join(said)

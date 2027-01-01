@@ -16,13 +16,15 @@ from typing import Any, Literal
 
 import psycopg
 
-from mindo import messages
+from mindo import messages, progress
 from mindo.config import Config
 from mindo.llm import LlmClient, LlmError, LlmRejected, LlmUnavailable, Message
 from mindo.messengers import Adapter, Busy, Incoming, NotConnected, Refused, outbox
+from mindo.queue import back_in_line
 from mindo.redact import Redactor
 from mindo.store import Store, StoreError, storable
 from mindo.tasks import UNFINISHED, TaskStatus
+from mindo.words import is_all
 
 _LOG = logging.getLogger(__name__)
 _LONGEST_SHOWN = 8_000
@@ -74,6 +76,7 @@ class _Row:
     body: str
     quoted: str | None
     mentions_mindo: bool  # or was written to it alone
+    alone: bool  # the conversation is one between its sender and mindo
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,7 @@ SELECT * FROM (
     SELECT m.id, m.conversation_id, c.messenger, coalesce(c.external_id, c.screen_name),
         c.watch, m.external_id, coalesce(m.thread_ref, m.external_id) AS thread, m.sender_key,
         m.sent_at, coalesce(m.body, ''), m.quoted, m.mentions_mindo,
+        c.kind IN ('dm', 'one_to_one') AS alone,
         row_number() OVER (PARTITION BY m.conversation_id, coalesce(m.thread_ref, m.external_id)
             ORDER BY m.sent_at, m.id) AS place,
         EXISTS (SELECT 1 FROM tasks t WHERE t.conversation_id = m.conversation_id
@@ -229,7 +233,7 @@ class Triage:
                     "may_ask": sorted(self._may_ask),
                 },
             )
-            return [_Row(*row[:12]) for row in await found.fetchall()]
+            return [_Row(*row[:13]) for row in await found.fetchall()]
 
     async def _for_the_llm(self) -> list[_Row]:
         """Of every thread the first message that waits for the LLM."""
@@ -269,10 +273,15 @@ class Triage:
         and where it was written. Gives whether that was enough."""
         if not row.watched:
             await self._store.sort_message_in(connection, row.id, "not_request")
+        elif row.sender in self._known and thread.task is not None and self._asks_how(row):
+            await self._say(connection, row, await progress.of_task(connection, thread.task))
+            await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
         elif row.sender in self._known and thread.task is not None:
             said = {"text": row.body, "passed_on": row.quoted, "message": row.external_id}
             # One that is only dealt with now, but was written first, is no later word.
             kind = "earlier" if thread.earlier else "reply"
+            # Before the word is added to the record: a worker takes the two in this order.
+            await back_in_line(connection, thread.task, TaskStatus.WAITING_ANSWER)
             await self._store.record_in(connection, thread.task, kind, row.sender, said)
             await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
         elif row.sender not in self._may_ask:
@@ -282,9 +291,17 @@ class Triage:
                 where = row.conversation
                 await self._store.audit_in(connection, "no_right", row.sender, where, detail)
             await self._store.sort_message_in(connection, row.id, "not_request")
+        elif row.mentions_mindo and self._asks_how(row):
+            text = await progress.for_person(connection, row.conversation_id, row.sender, row.alone)
+            await self._say(connection, row, text)
+            await self._store.sort_message_in(connection, row.id, "n/a")
         else:
             return False
         return True
+
+    def _asks_how(self, row: _Row) -> bool:
+        """Whether the message asks how it stands, and nothing else."""
+        return is_all(row.body, self._config.phrases.status, row.mentions_mindo)
 
     async def _look(self, connection: psycopg.AsyncConnection, row: _Row) -> _Thread | None:
         """Lock the thread of a message until the end of this transaction, and see how it
@@ -303,7 +320,9 @@ class Triage:
             "SELECT t.id, (m.sent_at, m.id) > (%s, %s) FROM tasks t"
             " LEFT JOIN messages m ON m.id = t.request_message_id"
             " WHERE t.conversation_id = %s AND t.thread_ref = %s AND t.status = ANY(%s)"
-            " ORDER BY t.id DESC LIMIT 1",
+            # A worker that is just ending the task, or putting it down to wait, is waited
+            # for: how it stands with the task is then what is decided on.
+            " ORDER BY t.id DESC LIMIT 1 FOR NO KEY UPDATE OF t",
             (row.sent_at, row.id, *where, [str(one) for one in UNFINISHED]),
         )
         (task, earlier) = await found.fetchone() or (None, False)
@@ -433,7 +452,7 @@ class Triage:
                 "unfinished": [str(one) for one in UNFINISHED],
             },
         )
-        for other in [_Row(*one[:12]) for one in await found.fetchall()]:
+        for other in [_Row(*one[:13]) for one in await found.fetchall()]:
             earlier = (other.sent_at, other.id) < (row.sent_at, row.id)
             await self._decide(connection, other, replace(thread, task=int(task), earlier=earlier))
             self._is_sorted(other)

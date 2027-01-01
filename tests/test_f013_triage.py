@@ -13,7 +13,7 @@ from fakes.messenger import FakeAdapter, Played
 from fakes.messenger import message as written
 from fakes.postgres import Server, server
 
-from mindo.config.model import Config, Llm, Messenger, Person
+from mindo.config.model import Config, Llm, Messenger, Person, Phrases
 from mindo.intake import Intake
 from mindo.llm import LlmError, LlmRejected, LlmUnavailable, Message, OpenAiClient, Reply
 from mindo.messengers import Adapter, NotConnected, NotDone, Refused, outbox
@@ -40,6 +40,7 @@ def person(name: str, user: str, *roles: str) -> Person:
 
 
 CONFIG = Config.model_construct(
+    phrases=Phrases(),
     messengers=[WORK],
     people=[
         person("r1", "U1", "requester"),

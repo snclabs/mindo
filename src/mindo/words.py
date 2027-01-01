@@ -1,0 +1,22 @@
+"""Messages that are one of a few agreed phrases, and nothing besides."""
+
+import unicodedata
+from collections.abc import Sequence
+
+_MINDO = "@mindo"
+# What may stand around a phrase without making it another one.
+_AROUND = " .,:;!?~…。、"
+
+
+def _plain(text: str) -> str:
+    shown = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    return shown.strip(_AROUND)
+
+
+def is_all(text: str, phrases: Sequence[str], mentions_mindo: bool) -> bool:
+    """Whether the whole message is one of the phrases. Where mindo is mentioned, that
+    mention before or after it does not count."""
+    said = _plain(text)
+    if mentions_mindo:
+        said = _plain(said.removeprefix(_MINDO).removesuffix(_MINDO))
+    return bool(said) and said in {_plain(one) for one in phrases}
