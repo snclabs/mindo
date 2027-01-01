@@ -51,11 +51,15 @@ class Lease:
         self._owner = owner
         self._seconds = seconds
         self._good_until = good_until  # by the clock of the event loop
+        # The transactions in which it is given up; each may still be undone.
+        self._giving_up: set[psycopg.AsyncConnection] = set()
+        self._given_up = False
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[psycopg.AsyncConnection]:
         """A transaction in which the task is this worker's until its end. Raises LeaseLost
-        when it is not."""
+        when it is not. Inside it only what ends in _in may be called: anything else would
+        begin a transaction of its own, and wait for this one."""
         async with self._store.transaction() as connection:
             found = await connection.execute(
                 "SELECT 1 FROM tasks WHERE id = %s AND lease_owner = %s AND status = %s"
@@ -64,7 +68,14 @@ class Lease:
             )
             if await found.fetchone() is None:
                 raise LeaseLost(f"task {self.task} is not worked on here any more")
-            yield connection
+            try:
+                yield connection
+                gives_up = connection in self._giving_up
+            except BaseException:
+                self._giving_up.discard(connection)
+                raise
+        if gives_up:
+            self._given_up = True
 
     async def renew(self) -> None:
         began = asyncio.get_running_loop().time()
@@ -81,6 +92,8 @@ class Lease:
         """Renews the lease for as long as the work inside goes on. When that does not
         succeed in time the work is cancelled, and LeaseLost raised."""
         loop = asyncio.get_running_loop()
+        if loop.time() >= self._good_until:
+            raise LeaseLost(f"the lease of task {self.task} has run out")
         limit = asyncio.timeout_at(self._good_until)
 
         async def keep() -> None:
@@ -88,16 +101,22 @@ class Lease:
             while True:
                 await asyncio.sleep(wait)
                 try:
-                    await self.renew()
+                    if not self._given_up:
+                        # On one connection that is dead it would wait for far too long.
+                        async with asyncio.timeout(self._seconds / 4):
+                            await self.renew()
                     wait = self._seconds / 4
                 except LeaseLost:
-                    if not limit.expired():
+                    if not self._giving_up and not limit.expired():
                         limit.reschedule(loop.time())
-                    return
-                except StoreError as error:
+                        return
+                except (StoreError, TimeoutError) as error:
                     _LOG.warning("the lease of task %s is not renewed: %s", self.task, error)
                     wait = self._seconds / 20
                 if limit.expired():
+                    return
+                if self._given_up:  # what is left to do needs no lease
+                    limit.reschedule(None)
                     return
                 limit.reschedule(self._good_until)
 
@@ -124,6 +143,7 @@ class Lease:
             " lease_until = NULL, updated_at = clock_timestamp() WHERE id = %s",
             (str(status), self.task),
         )
+        self._giving_up.add(connection)
 
     async def move(self, status: TaskStatus) -> None:
         async with self.transaction() as connection:
@@ -138,10 +158,17 @@ class Lease:
                 " WHERE id = %s",
                 (self.task,),
             )
+            self._giving_up.add(connection)
 
     async def record(self, kind: str, actor: str, payload: Any) -> int:
         async with self.transaction() as connection:
-            return await self._store.record_in(connection, self.task, kind, actor, payload)
+            return await self.record_in(connection, kind, actor, payload)
+
+    async def record_in(
+        self, connection: psycopg.AsyncConnection, kind: str, actor: str, payload: Any
+    ) -> int:
+        """The same in a transaction of this lease that does more."""
+        return await self._store.record_in(connection, self.task, kind, actor, payload)
 
     async def events(self, *, after: int = 0) -> list[Event]:
         return await self._store.events(self.task, after=after)
@@ -223,6 +250,14 @@ class Queue:
                 (str(TaskStatus.QUEUED), free),
             )
             rows = await found.fetchall()
+            # Of one that somebody is changing right now nobody knows whether it will wait.
+            found = await connection.execute(
+                "SELECT id FROM tasks WHERE id = ANY(%s) AND status = %s"
+                " ORDER BY id FOR NO KEY UPDATE SKIP LOCKED",
+                ([row[0] for row in rows], str(TaskStatus.QUEUED)),
+            )
+            still = {task for (task,) in await found.fetchall()}
+            rows = [row for row in rows if row[0] in still]
             for task, conversation, thread, place in rows:
                 words = messages.in_line(int(place) - free)
                 await outbox.put(

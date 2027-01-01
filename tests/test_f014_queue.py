@@ -457,3 +457,122 @@ async def test_ac_009_8_who_answered_and_has_to_wait_again_is_told_again(world: 
     assert await queue.tell_waiting() == 1
     assert await queue.tell_waiting() == 0
     assert [task for task, _, _ in await world.said()] == [2, 2]
+
+
+async def test_task_is_not_taken_over_in_the_middle_of_a_transaction(world: World) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue("w1", seconds=0.5))
+    async with lease.transaction() as connection:
+        await asyncio.sleep(0.7)
+        assert await world.queue("w2").take() is None
+        await lease.record_in(connection, "step", "mindo", {})
+    assert (await taken(world.queue("w2"))).task == 1
+
+
+@pytest.mark.ac("AC-009-8")
+async def test_ac_009_8_nobody_is_told_twice_when_several_tell(world: World) -> None:
+    for _ in range(15):
+        await world.rows("WITH gone AS (DELETE FROM outbox) DELETE FROM tasks RETURNING 1")
+        await world.asked(6)
+        await asyncio.gather(*(world.queue().tell_waiting() for _ in range(5)))
+        assert len(await world.said()) == 3
+
+
+@pytest.mark.ac("AC-009-8")
+async def test_ac_009_8_task_that_is_being_called_off_is_not_told_that_it_waits(
+    world: World,
+) -> None:
+    await world.asked(2)
+    queue = world.queue(places=1)
+    await taken(queue)
+    async with world.store.transaction() as connection:
+        await connection.execute("UPDATE tasks SET status = 'cancelled' WHERE id = 2")
+        async with asyncio.timeout(2):  # it does not wait for that either
+            assert await queue.tell_waiting() == 0
+    assert await queue.tell_waiting() == 0
+    assert await world.said() == []
+
+
+async def test_worker_that_freezes_in_a_transaction_does_not_hold_it_for_ever(
+    world: World,
+) -> None:
+    """The database ends a transaction in which nothing happens; also one whose worker is
+    gone without a word."""
+    frozen = Store(world.postgres.url(world.database), HIDING, answer_seconds=1)
+    await frozen.open()
+    try:
+        async with frozen.transaction() as connection:
+            kept = await connection.execute(
+                "SELECT current_setting('idle_in_transaction_session_timeout'),"
+                " current_setting('tcp_keepalives_idle')"
+            )
+            ((idle, alive),) = await kept.fetchall()
+    finally:
+        await frozen.close()
+    assert idle == "2s"
+    assert int(alive) == 15
+
+
+async def test_renewal_that_hangs_is_given_up_and_tried_again(world: World) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue(seconds=3))
+    real, calls = lease.renew, 0
+
+    async def hangs_once() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(30)
+        await real()
+
+    lease.renew = hangs_once  # type: ignore[method-assign]
+    async with lease.hold():
+        await asyncio.sleep(4)
+    assert calls > 1
+
+
+@pytest.mark.parametrize("how", ["move", "let_go"])
+async def test_what_comes_after_the_task_was_given_up_is_not_cut_off(
+    world: World, how: str
+) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue(seconds=1))
+    async with lease.hold():
+        await (lease.move(TaskStatus.DONE) if how == "move" else lease.let_go())
+        await asyncio.sleep(1.5)
+
+
+async def test_move_that_was_undone_does_not_end_the_watch_over_the_lease(world: World) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue(seconds=1))
+    with pytest.raises(LeaseLost):
+        async with asyncio.timeout(5), lease.hold():
+            with pytest.raises(RuntimeError):
+                async with lease.transaction() as connection:
+                    await lease.move_in(connection, TaskStatus.DONE)
+                    raise RuntimeError("it broke")
+            await world.passes(10)
+            await asyncio.sleep(30)
+
+
+async def test_nothing_is_begun_on_a_lease_that_has_run_out(world: World) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue(seconds=0.2))
+    await asyncio.sleep(0.3)
+    begun = False
+    with pytest.raises(LeaseLost):
+        async with lease.hold():
+            begun = True
+    assert not begun
+
+
+async def test_renewal_during_the_last_transaction_does_not_cut_off_what_comes_after(
+    world: World,
+) -> None:
+    await world.asked(1)
+    lease = await taken(world.queue(seconds=2))
+    async with lease.hold():
+        async with lease.transaction() as connection:
+            await lease.move_in(connection, TaskStatus.DONE)
+            await asyncio.sleep(0.8)  # a renewal begins meanwhile, and waits
+        await asyncio.sleep(2)

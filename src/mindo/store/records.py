@@ -105,9 +105,18 @@ class Store:
             kwargs={"connect_timeout": _CONNECT_SECONDS},
         )
 
-    @staticmethod
-    async def _configure(connection: psycopg.AsyncConnection) -> None:
+    async def _configure(self, connection: psycopg.AsyncConnection) -> None:
         await connection.execute("SET TIME ZONE 'UTC'")
+        # A transaction whose process is frozen, or gone without a word, would keep its locks
+        # for ever. Nobody here takes longer than answer_seconds.
+        idle = f"{int((self._answer + 1) * 1000)}ms"
+        for name, value in (
+            ("idle_in_transaction_session_timeout", idle),
+            ("tcp_keepalives_idle", "15"),
+            ("tcp_keepalives_interval", "5"),
+            ("tcp_keepalives_count", "3"),
+        ):
+            await connection.execute("SELECT set_config(%s, %s, false)", (name, value))
         await connection.commit()
 
     @staticmethod
