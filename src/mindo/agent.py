@@ -453,6 +453,12 @@ class _Work:
         ]
         used_tools = any(name not in _STEERED for name in called)
         answers = [event.id for event in events if event.kind == "reply"]
+        asked = [
+            event.id
+            for event in events
+            if event.kind == "question"
+            or (event.kind == "moved" and event.payload["to"] == TaskStatus.WAITING_ANSWER)
+        ]
         shown: dict[int, list[str]] = {}
         for one in given["evidence"]:
             named = [str(name).strip().upper() for name in one["results"]]
@@ -472,10 +478,13 @@ class _Work:
                     amiss.append(f"There is no result {name[:20]}.")
                     continue
                 unseen = unseen or result.id > self._journal.seen
-                # What nobody could tell, somebody has looked at and told.
+                # What nobody could tell, somebody was asked about, and has answered. What
+                # the answer says is for the LLM to read.
                 unsure = result.payload["status"] == "unknown" or result.payload.get("maybe_done")
                 told = unsure and any(
-                    result.id < answer <= self._journal.seen for answer in answers
+                    result.id < question < answer <= self._journal.seen
+                    for question in asked
+                    for answer in answers
                 )
                 if not result.payload.get("worked") and not told:
                     amiss.append(f"{name} does not show that anything went well.")

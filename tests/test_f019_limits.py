@@ -1064,3 +1064,85 @@ async def test_ac_009_7_work_that_was_ended_is_told_as_not_known(world: Work) ->
     await world.rows("""UPDATE actions SET result = '{"status": "ended"}' RETURNING 1""")
     await says(world, thread, "멈춰")
     assert "확인하지 못한 것: order." in await last(world)
+
+
+@pytest.mark.ac("AC-009-2")
+@pytest.mark.parametrize("when", ["before the order", "without being asked", "asked before it"])
+async def test_ac_009_2_word_that_answers_nothing_shows_nothing(world: Work, when: str) -> None:
+    thread = await world.asked()
+    tool = an_api(httpx.ReadTimeout("no answer"))
+    world.registry.add(tool)
+    order: tuple[str, Any] = (tool.spec.name, {})
+    if when == "before the order":
+        world.calls(("plan", PLAN), ("ask", {"question": "주문할까요?"}))
+        await world.work()
+        await says(world, thread, "네")
+        world.calls(order)
+        named = "R3"
+    elif when == "asked before it":
+        world.calls(("plan", PLAN), ("ask", {"question": "주문할까요?"}))
+        await world.work()
+        await says(world, thread, "네")
+        world.calls(order)
+        world.calls(("look", {}))
+        when_asked(world, 2, lambda: says(world, thread, "빨리 좀요"))
+        named = "R3"
+    else:
+        world.calls(("plan", PLAN), order)
+        world.calls(("look", {}))
+        when_asked(world, 2, lambda: says(world, thread, "빨리 좀요"))
+        named = "R2"
+    world.calls(finish(named))
+    world.calls(GIVE_UP)
+    await world.work()
+    assert await world.status() == "failed"
+    assert any("does not show" in told for _, told in await world.results())
+
+
+@pytest.mark.ac("AC-009-7")
+@pytest.mark.parametrize("chain", [(303, 307, 404), (307, 303, 404), (308, 302, 403)])
+async def test_ac_009_7_order_that_was_taken_stays_taken_however_it_is_sent_on(chain: Any) -> None:
+    steps = iter(chain)
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(steps), headers={"location": "/on"}, json={})
+
+    api = Api.model_validate(
+        {
+            "name": "shop",
+            "base_url": "https://shop.example.com",
+            "endpoints": [{"method": "POST", "path": "/orders", "description": "orders"}],
+            "default_class": "write",
+        }
+    )
+    registry = Registry(HIDING)
+    (tool,) = api_tools(api, transport=httpx.MockTransport(answers))
+    registry.add(tool)
+    assert (await registry.call(tool.spec.name, {})).maybe_done
+
+
+@pytest.mark.ac("AC-009-7")
+async def test_ac_009_7_stop_of_an_approver_is_about_what_all_have_written(world: Work) -> None:
+    now = datetime.now(UTC)
+    thread = await world.asked(sent_at=now - timedelta(minutes=9))
+    await says(world, thread, "멈춰", "U2")
+    late = now - timedelta(minutes=1)
+    await world.comes(
+        "@mindo 재고도", thread=thread, mentions_mindo=True, sender="U3", sent_at=late
+    )
+    await world.sort()
+    assert len(await world.tasks()) == 1
+
+
+@pytest.mark.ac("AC-009-7")
+async def test_ac_009_7_word_that_was_called_off_goes_to_no_other_task(world: Work) -> None:
+    """It comes in late, along with the request of somebody else in the same thread."""
+    now = datetime.now(UTC)
+    thread = await world.comes("주문 좀 세어 주면", sender="U3", sent_at=now - timedelta(minutes=9))
+    await world.comes("@mindo 멈춰", thread=thread, mentions_mindo=True, sent_at=now)
+    await world.triage.accept_due()
+    await world.comes("재고도 지워 줘", thread=thread, sent_at=now - timedelta(minutes=5))
+    world.judges("request", "주문 세기")
+    await world.triage.sort_due()
+    assert len(await world.tasks()) == 1
+    assert [one.kind for one in await world.store.events(1)] == ["request"]

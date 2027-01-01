@@ -372,6 +372,33 @@ class Triage:
             await self._say(connection, row, messages.going_on())
         return True
 
+    async def _others(
+        self, connection: psycopg.AsyncConnection, row: _Row
+    ) -> list[tuple[Any, ...]]:
+        """What else was written in the thread of a message, in order."""
+        found = await connection.execute(
+            "SELECT body, triage, sender_key, (sent_at, id) < (%s, %s), mentions_mindo"
+            " FROM messages"
+            " WHERE conversation_id = %s AND coalesce(thread_ref, external_id) = %s"
+            " AND direction = 'in' AND id <> %s ORDER BY sent_at, id",
+            (row.sent_at, row.id, row.conversation_id, row.thread, row.id),
+        )
+        return await found.fetchall()
+
+    def _is_called_off(self, row: _Row, others: Sequence[Sequence[Any]]) -> bool:
+        """Whether a stop that was written after the message has been dealt with already:
+        one of the same person, or of an approver. others are the messages of the thread:
+        what they say, as what they were sorted, by whom, whether they were written before
+        this one, and whether they mention mindo."""
+        may = {row.sender, *self._may_approve}
+        return any(
+            not first
+            and triage != "pending"
+            and sender in may
+            and is_all(str(body or ""), self._stop_words, mentions)
+            for body, triage, sender, first, mentions in others
+        )
+
     def _comes_after(self, row: _Row, thread: _Thread) -> bool:
         """Whether the message has to wait until the task of its thread has stopped, as it
         was told to: it is no word to that task any more, but may ask for something new."""
@@ -417,28 +444,14 @@ class Triage:
         )
         row_found = await found.fetchone()
         (task, earlier, at_limit, stopping) = row_found or (None, False, False, False)
-        found = await connection.execute(
-            "SELECT body, triage, sender_key, (sent_at, id) < (%s, %s), mentions_mindo"
-            " FROM messages"
-            " WHERE conversation_id = %s AND coalesce(thread_ref, external_id) = %s"
-            " AND direction = 'in' AND id <> %s ORDER BY sent_at, id",
-            (row.sent_at, row.id, *where, row.id),
-        )
-        others = await found.fetchall()
+        others = await self._others(connection, row)
         before = [
             str(body)
             for body, _, sender, first, _ in others
             if body and first and sender in self._may_ask
         ]
         asked = any(triage == "unsure" for _, triage, _, _, _ in others)
-        may = {row.sender, *self._may_approve}
-        called_off = any(
-            not first
-            and triage != "pending"
-            and sender in may
-            and is_all(str(body or ""), self._stop_words, mentions)
-            for body, triage, sender, first, mentions in others
-        )
+        called_off = self._is_called_off(row, others)
         told = tuple(before[-5:])
         return _Thread(task, bool(earlier), asked, told, bool(at_limit), bool(stopping), called_off)
 
@@ -560,7 +573,9 @@ class Triage:
         )
         for other in [_Row(*one[:13]) for one in await found.fetchall()]:
             earlier = (other.sent_at, other.id) < (row.sent_at, row.id)
-            await self._decide(connection, other, replace(thread, task=int(task), earlier=earlier))
+            called_off = self._is_called_off(other, await self._others(connection, other))
+            stands = replace(thread, task=int(task), earlier=earlier, called_off=called_off)
+            await self._decide(connection, other, stands)
             self._is_sorted(other)
             found = await connection.execute(
                 "SELECT status = ANY(%s) FROM tasks WHERE id = %s",
