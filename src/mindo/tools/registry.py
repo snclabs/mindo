@@ -2,18 +2,23 @@
 
 import inspect
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Outcome, Tool
-from mindo.tools.policy import as_written, decide, describe, fingerprint
+from mindo.tools.base import Begin, Begun, Found, Outcome, Tool
+from mindo.tools.policy import as_written, class_of, describe, fingerprint
 
 _FORBIDDEN = "This action is forbidden here. It is not done, with or without approval."
 _NEEDS_APPROVAL = "This action needs the approval of an approver before it is done."
 _NOT_SHOWN = "(the tool ran; what it gave back cannot be shown)"
 _LONGEST_NAME = 80
 _LONGEST_RESULT = 20_000
+
+
+class CannotLook(Exception):
+    """What became of a call cannot be seen at the moment. Secrets are hidden in the text."""
 
 
 class Registry:
@@ -84,6 +89,7 @@ class Registry:
         *,
         context: Any = None,
         approved: str | None = None,
+        begin: Begin | None = None,
     ) -> Outcome:
         """Run the tool if the rules allow it, and say what came of the call.
 
@@ -91,6 +97,9 @@ class Registry:
         very call, which the approval flow passes after an approver has approved it.
         Nothing in the arguments or the context stands for that. The context is handed
         to the tool and to its rule as it is.
+
+        begin is awaited when everything is decided and the tool is about to run, and only
+        then. The tool does not run when it raises, and the error goes to the caller.
         """
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None:
@@ -102,7 +111,7 @@ class Registry:
             return Outcome("unknown_tool", f'No tool is named "{shown}".')
         if tool.action_class == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)  # whatever the arguments are
-        redactor = self.redactor if tool.redactor is None else self._joined[tool.redactor]
+        redactor = self._redactor_of(tool)
         try:
             # The arguments are written down once, as JSON. What is judged, described,
             # approved and run is that one writing of them: they cannot be changed under
@@ -111,18 +120,20 @@ class Registry:
             arguments = as_written(arguments)
         except Exception as error:
             return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
-        decision = decide(tool, arguments, context)
-        if decision == "forbidden":
+        action_class = class_of(tool, arguments, context)
+        if action_class == "forbidden":
             return Outcome("forbidden", _FORBIDDEN)
-        if decision == "approval":
+        if action_class == "approval" or begin is not None:
             try:
                 mark = fingerprint(name, arguments)
                 what = redactor.text(describe(name, arguments))
             except Exception as error:
                 # Arguments nested so deep that they can be read but not written out.
                 return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
-            if type(approved) is not str or approved != mark:
+            if action_class == "approval" and (type(approved) is not str or approved != mark):
                 return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, tool.reversible)
+            if begin is not None:
+                await begin(Begun(action_class != "read", mark, what))
         try:
             result = tool.run(arguments, context)
             if inspect.isawaitable(result):
@@ -135,3 +146,28 @@ class Registry:
             # The tool has done its work. Calling that a failure would have it done again.
             shown = _NOT_SHOWN
         return Outcome("done", shown)
+
+    def _redactor_of(self, tool: Tool) -> Redactor:
+        return self.redactor if tool.redactor is None else self._joined[tool.redactor]
+
+    async def find(
+        self, name: str, arguments: Mapping[str, Any], begun_at: datetime, *, context: Any = None
+    ) -> Found:
+        """What became of a call that was cut off, as far as its target can tell. Raises
+        CannotLook when it cannot be looked at now, which says nothing."""
+        tool = self._tools.get(name)
+        if tool is None or tool.find is None:
+            return Found("unknown")
+        problem = ""
+        try:
+            found = await tool.find(as_written(arguments), context, begun_at)
+        except Exception as error:
+            problem = self._failure(error, self._redactor_of(tool))
+        if problem:  # raised here: the error of the tool may hold its secrets
+            raise CannotLook(problem)
+        if found.status not in ("done", "not_done"):
+            return Found("unknown")
+        try:
+            return Found(found.status, self._shown(found.content, self._redactor_of(tool)))
+        except Exception:
+            return Found(found.status, _NOT_SHOWN)

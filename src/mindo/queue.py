@@ -77,6 +77,11 @@ class Lease:
         if gives_up:
             self._given_up = True
 
+    @property
+    def good(self) -> bool:
+        """Whether nobody else can have the task yet, as far as can be told from here."""
+        return asyncio.get_running_loop().time() < self._good_until
+
     async def renew(self) -> None:
         began = asyncio.get_running_loop().time()
         async with self.transaction() as connection:
@@ -169,6 +174,16 @@ class Lease:
     ) -> int:
         """The same in a transaction of this lease that does more."""
         return await self._store.record_in(connection, self.task, kind, actor, payload)
+
+    async def begin_action_in(
+        self, connection: psycopg.AsyncConnection, target: str, fingerprint: str
+    ) -> int:
+        return await self._store.begin_action_in(connection, self.task, target, fingerprint)
+
+    async def end_action_in(
+        self, connection: psycopg.AsyncConnection, number: int, result: Any
+    ) -> None:
+        await self._store.end_action_in(connection, number, result)
 
     async def events(self, *, after: int = 0) -> list[Event]:
         return await self._store.events(self.task, after=after)

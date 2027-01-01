@@ -242,6 +242,29 @@ class Store:
         (number,) = await found.fetchone() or (0,)
         return int(number)
 
+    async def begin_action_in(
+        self, connection: psycopg.AsyncConnection, task_id: int, target: str, fingerprint: str
+    ) -> int:
+        """Note that something is about to be changed. Gives the number of the entry."""
+        found = await connection.execute(
+            "INSERT INTO actions (task_id, kind, target, args_fingerprint, intent_at)"
+            " VALUES (%s, 'tool', %s, %s, clock_timestamp()) RETURNING id",
+            (task_id, self._word(target), fingerprint),
+        )
+        (number,) = await found.fetchone() or (0,)
+        return int(number)
+
+    async def end_action_in(
+        self, connection: psycopg.AsyncConnection, number: int, result: Any
+    ) -> None:
+        """Note what came of it. What was noted once stays."""
+        kept = await asyncio.to_thread(self._kept, result)
+        await connection.execute(
+            "UPDATE actions SET result = %s, result_at = clock_timestamp()"
+            " WHERE id = %s AND result_at IS NULL",
+            (kept, number),
+        )
+
     async def events(self, task_id: int, *, after: int = 0, most: int = 10_000) -> list[Event]:
         """The record of a task from an entry on, in order."""
         async with self.transaction() as connection:

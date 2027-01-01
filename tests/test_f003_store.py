@@ -48,7 +48,9 @@ def test_ac_013_8_released_files_are_as_they_were() -> None:
 
 @pytest.mark.ac("AC-014-1")
 def test_ac_014_1_nothing_writes_to_the_record_past_the_store() -> None:
-    writes = re.compile(r"(?i)\b(insert\s+into|copy|update)\s+(task_events|audit_log|messages)\b")
+    writes = re.compile(
+        r"(?i)\b(insert\s+into|copy|update)\s+(task_events|audit_log|messages|actions)\b"
+    )
 
     outside = [
         str(file)

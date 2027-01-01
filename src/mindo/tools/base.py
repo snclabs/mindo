@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 
 from mindo.config.model import ActionClass
@@ -20,6 +21,33 @@ Rule = Callable[[Mapping[str, Any], Any], ActionClass]
 
 
 @dataclass(frozen=True)
+class Found:
+    """What became of a call that was cut off in the middle, as its target tells."""
+
+    status: Literal["done", "not_done", "unknown"]
+    content: Any = None
+
+
+# For a tool that changes something: looks at the target for what became of a call with
+# these arguments that was begun at that time. It changes nothing itself. "not_done" says
+# that it will not come to pass any more either: a call that may still be under way there
+# is "unknown".
+Find = Callable[[Mapping[str, Any], Any, datetime], Awaitable[Found]]
+
+
+@dataclass(frozen=True)
+class Begun:
+    """A call that is allowed and is about to run."""
+
+    changes: bool  # whether it may change anything; only what is registered as read does not
+    fingerprint: str
+    what: str
+
+
+Begin = Callable[[Begun], Awaitable[None]]
+
+
+@dataclass(frozen=True)
 class Tool:
     """A tool as registered: what the LLM is told of it, its action class, and its work.
 
@@ -34,6 +62,7 @@ class Tool:
     reversible: Reversible = "unknown"
     rule: Rule | None = None
     redactor: Redactor | None = None
+    find: Find | None = None
 
 
 @dataclass(frozen=True)

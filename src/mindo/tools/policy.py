@@ -63,8 +63,8 @@ def as_written(arguments: Mapping[str, Any]) -> dict[str, Any]:
     return read
 
 
-def decide(tool: Tool, arguments: Mapping[str, Any], context: Any = None) -> Decision:
-    """Whether this call may run, needs approval first, or is forbidden.
+def class_of(tool: Tool, arguments: Mapping[str, Any], context: Any = None) -> ActionClass:
+    """The action class of this very call.
 
     A tool registered as forbidden is forbidden, whatever its rule says. For any other
     tool its rule, if it has one, decides for this call. A class that is none of the
@@ -72,13 +72,21 @@ def decide(tool: Tool, arguments: Mapping[str, Any], context: Any = None) -> Dec
     """
     if tool.action_class == "forbidden":
         return "forbidden"
-    action_class: Any = tool.action_class
+    action_class: ActionClass = tool.action_class
     if tool.rule is not None:
         try:
             action_class = tool.rule(arguments, context)
         except Exception:
             return "approval"
-    return _DECISIONS.get(action_class, "approval") if type(action_class) is str else "approval"
+    # A rule may give anything, whatever it says it gives.
+    if type(action_class) is not str or action_class not in _DECISIONS:
+        return "approval"
+    return action_class
+
+
+def decide(tool: Tool, arguments: Mapping[str, Any], context: Any = None) -> Decision:
+    """Whether this call may run, needs approval first, or is forbidden."""
+    return _DECISIONS[class_of(tool, arguments, context)]
 
 
 def fingerprint(name: str, arguments: Mapping[str, Any]) -> str:
