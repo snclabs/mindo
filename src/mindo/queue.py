@@ -1,0 +1,254 @@
+"""The queue of tasks: whose turn it is, and who works on what.
+
+A worker takes a task on a lease and renews it while it works. When the worker dies, the
+lease runs out and another one takes the task over. Whatever a worker writes about its task
+goes through the lease, which is looked at in the same transaction: one that was thought
+dead and comes back can change nothing any more.
+
+All times are those of the database, as the clocks of the workers may differ.
+"""
+
+import asyncio
+import logging
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import psycopg
+
+from mindo import messages
+from mindo.messengers import outbox
+from mindo.redact import Redactor
+from mindo.store import Event, Store, StoreError
+from mindo.tasks import WAITING, TaskStatus
+
+_LOG = logging.getLogger(__name__)
+# Of its time a worker uses only this much without news, so that it has long stopped when
+# another one may begin.
+_SAFE = 0.8
+# Taken by whoever counts the places. To be held only for a moment.
+_PLACES = "SELECT pg_advisory_xact_lock(hashtextextended('places of tasks', 0))"
+_COUNT_TIME = (
+    "active_seconds = active_seconds"
+    " + greatest(0, extract(epoch FROM clock_timestamp() - counted_at)),"
+    " counted_at = clock_timestamp()"
+)
+
+
+class LeaseLost(Exception):
+    """The task is not this worker's any more: another one may be at work on it."""
+
+
+class Lease:
+    """A task, for as long as one worker has it."""
+
+    def __init__(
+        self, store: Store, task: int, owner: str, seconds: float, good_until: float
+    ) -> None:
+        self.task = task
+        self._store = store
+        self._owner = owner
+        self._seconds = seconds
+        self._good_until = good_until  # by the clock of the event loop
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[psycopg.AsyncConnection]:
+        """A transaction in which the task is this worker's until its end. Raises LeaseLost
+        when it is not."""
+        async with self._store.transaction() as connection:
+            found = await connection.execute(
+                "SELECT 1 FROM tasks WHERE id = %s AND lease_owner = %s AND status = %s"
+                " AND lease_until > clock_timestamp() FOR NO KEY UPDATE",
+                (self.task, self._owner, str(TaskStatus.RUNNING)),
+            )
+            if await found.fetchone() is None:
+                raise LeaseLost(f"task {self.task} is not worked on here any more")
+            yield connection
+
+    async def renew(self) -> None:
+        began = asyncio.get_running_loop().time()
+        async with self.transaction() as connection:
+            await connection.execute(
+                f"UPDATE tasks SET {_COUNT_TIME}, lease_until = clock_timestamp()"  # noqa: S608
+                " + make_interval(secs => %s) WHERE id = %s",
+                (self._seconds, self.task),
+            )
+        self._good_until = began + self._seconds * _SAFE
+
+    @asynccontextmanager
+    async def hold(self) -> AsyncIterator[None]:
+        """Renews the lease for as long as the work inside goes on. When that does not
+        succeed in time the work is cancelled, and LeaseLost raised."""
+        loop = asyncio.get_running_loop()
+        limit = asyncio.timeout_at(self._good_until)
+
+        async def keep() -> None:
+            wait = self._seconds / 4
+            while True:
+                await asyncio.sleep(wait)
+                try:
+                    await self.renew()
+                    wait = self._seconds / 4
+                except LeaseLost:
+                    if not limit.expired():
+                        limit.reschedule(loop.time())
+                    return
+                except StoreError as error:
+                    _LOG.warning("the lease of task %s is not renewed: %s", self.task, error)
+                    wait = self._seconds / 20
+                if limit.expired():
+                    return
+                limit.reschedule(self._good_until)
+
+        try:
+            async with limit:
+                keeper = asyncio.create_task(keep())
+                try:
+                    yield
+                finally:
+                    keeper.cancel()
+                    await asyncio.wait([keeper])
+        except TimeoutError:
+            if not limit.expired():
+                raise
+            raise LeaseLost(f"the lease of task {self.task} could not be renewed") from None
+
+    async def move_in(self, connection: psycopg.AsyncConnection, status: TaskStatus) -> None:
+        """The task waits for somebody, or is at its end: its place is free. To be called in
+        a transaction of this lease, along with what is said about it."""
+        if status is TaskStatus.RUNNING:
+            raise ValueError("a task that is worked on keeps its lease")
+        await connection.execute(
+            f"UPDATE tasks SET {_COUNT_TIME}, status = %s, lease_owner = NULL,"  # noqa: S608
+            " lease_until = NULL, updated_at = clock_timestamp() WHERE id = %s",
+            (str(status), self.task),
+        )
+
+    async def move(self, status: TaskStatus) -> None:
+        async with self.transaction() as connection:
+            await self.move_in(connection, status)
+
+    async def let_go(self) -> None:
+        """This worker stops, and the task is not done: the next one goes on with it, before
+        anything new is begun."""
+        async with self.transaction() as connection:
+            await connection.execute(
+                f"UPDATE tasks SET {_COUNT_TIME}, lease_until = clock_timestamp()"  # noqa: S608
+                " WHERE id = %s",
+                (self.task,),
+            )
+
+    async def record(self, kind: str, actor: str, payload: Any) -> int:
+        async with self.transaction() as connection:
+            return await self._store.record_in(connection, self.task, kind, actor, payload)
+
+    async def events(self, *, after: int = 0) -> list[Event]:
+        return await self._store.events(self.task, after=after)
+
+
+class Queue:
+    """Gives out the tasks, never more at a time than there are places.
+
+    A task that is worked on has a place until it waits for somebody or is at its end; also
+    while its worker is dead and no other one has taken it over.
+    """
+
+    def __init__(
+        self,
+        store: Store,
+        redactor: Redactor,
+        worker: str,
+        places: int,
+        *,
+        lease_seconds: float = 60.0,
+    ) -> None:
+        self._store = store
+        self._redactor = redactor
+        self._worker = worker
+        self._places = places
+        self._seconds = lease_seconds
+
+    async def take(self) -> Lease | None:
+        """The next task, if there is one and a place for it: first those that a worker has
+        left in the middle, then the others in the order in which they were asked for."""
+        began = asyncio.get_running_loop().time()
+        # A name for this lease alone: the same worker may come by the same task again.
+        owner = f"{self._worker}/{uuid.uuid4().hex}"
+        async with self._store.transaction() as connection:
+            await connection.execute(_PLACES)
+            found = await connection.execute(
+                "SELECT id FROM tasks WHERE status = %s"
+                " AND (lease_until IS NULL OR lease_until <= clock_timestamp())"
+                " ORDER BY id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED",
+                (str(TaskStatus.RUNNING),),
+            )
+            row = await found.fetchone()
+            if row is None and await self._free(connection) > 0:
+                found = await connection.execute(
+                    "SELECT id FROM tasks WHERE status = %s"
+                    " ORDER BY id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED",
+                    (str(TaskStatus.QUEUED),),
+                )
+                row = await found.fetchone()
+            if row is None:
+                return None
+            await connection.execute(
+                "UPDATE tasks SET status = %s, lease_owner = %s, counted_at = clock_timestamp(),"
+                " lease_until = clock_timestamp() + make_interval(secs => %s),"
+                " updated_at = clock_timestamp() WHERE id = %s",
+                (str(TaskStatus.RUNNING), owner, self._seconds, row[0]),
+            )
+        good_until = began + self._seconds * _SAFE
+        return Lease(self._store, int(row[0]), owner, self._seconds, good_until)
+
+    async def _free(self, connection: psycopg.AsyncConnection) -> int:
+        found = await connection.execute(
+            "SELECT count(*) FROM tasks WHERE status = %s", (str(TaskStatus.RUNNING),)
+        )
+        (running,) = await found.fetchone() or (0,)
+        return self._places - int(running)
+
+    async def tell_waiting(self) -> int:
+        """Whoever asked for a task that there is no place for is told so, and how many are
+        before it. Gives how many were told."""
+        async with self._store.transaction() as connection:
+            await connection.execute(_PLACES)
+            free = max(0, await self._free(connection))
+            found = await connection.execute(
+                "SELECT id, conversation_id, thread_ref, place FROM (SELECT *,"
+                " row_number() OVER (ORDER BY id) AS place FROM tasks WHERE status = %s) AS q"
+                " WHERE place > %s AND told_waiting_at IS NULL AND conversation_id IS NOT NULL"
+                " ORDER BY id",
+                (str(TaskStatus.QUEUED), free),
+            )
+            rows = await found.fetchall()
+            for task, conversation, thread, place in rows:
+                words = messages.in_line(int(place) - free)
+                await outbox.put(
+                    connection, self._redactor, conversation, words, thread=thread, task=task
+                )
+            await connection.execute(
+                "UPDATE tasks SET told_waiting_at = clock_timestamp() WHERE id = ANY(%s)",
+                ([row[0] for row in rows],),
+            )
+        return len(rows)
+
+
+async def back_in_line(
+    connection: psycopg.AsyncConnection, task: int, waited_for: TaskStatus
+) -> bool:
+    """What a task waited for is there: it goes on when its turn comes, which is that of
+    when it was asked for. Gives whether the task did wait for that.
+
+    To be called before anything is added to the record of the task in the same transaction:
+    a worker takes the task first and its record then, and two that do it the other way
+    round would wait for each other."""
+    if waited_for not in WAITING:
+        raise ValueError(f"{waited_for} is not waiting for anybody")
+    found = await connection.execute(
+        "UPDATE tasks SET status = %s, told_waiting_at = NULL, updated_at = clock_timestamp()"
+        " WHERE id = %s AND status = %s RETURNING id",
+        (str(TaskStatus.QUEUED), task, str(waited_for)),
+    )
+    return await found.fetchone() is not None

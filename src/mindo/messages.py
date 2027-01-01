@@ -62,3 +62,10 @@ def too_long(longest: int) -> str:
 def all_cut_off(reasons: dict[str, str]) -> str:
     lines = [f"- {name}: {reason}" for name, reason in reasons.items()]
     return "\n".join(["[mindo] 등록된 모든 메신저에 연결할 수 없습니다.", *lines])
+
+
+def in_line(place: int) -> str:
+    return (
+        "지금은 다른 작업을 하고 있어 대기열에 넣었습니다."
+        f" 대기 순서는 {place}번째이고, 차례가 되면 바로 시작합니다."
+    )
