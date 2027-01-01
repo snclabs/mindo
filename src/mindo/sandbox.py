@@ -29,7 +29,7 @@ import httpx
 import psycopg
 
 from mindo.egress import Pass
-from mindo.store import Store
+from mindo.store import Store, StoreError
 from mindo.tasks import UNFINISHED
 
 _LOG = logging.getLogger(__name__)
@@ -486,18 +486,26 @@ class Workspaces:
         self._port = proxy_port
         self._name = name
         self._database = ""
+        self._keys: dict[int, str] = {}
         self._limits = limits or Limits()
 
-    async def _know_database(self) -> None:
-        """Another database numbers its tasks from one on too. Everything that is made here
-        carries the name of this one, so that the two never meet."""
-        if not self._database:
-            async with self.store.transaction() as connection:
-                found = await connection.execute("SELECT id FROM identity")
-                (self._database,) = await found.fetchone() or ("",)
+    async def _know(self, *tasks: int) -> None:
+        """Another database numbers its tasks from one on too, and one that was set back
+        gives out a number twice. What is made here carries the name of the database and the
+        key of the task, so that nobody comes by the files of another task."""
+        async with self.store.transaction() as connection:
+            found = await connection.execute("SELECT id FROM identity")
+            row = await found.fetchone()
+            if row is None or not row[0]:
+                raise StoreError("this database has lost its name (the row in identity)")
+            self._database = str(row[0])
+            found = await connection.execute(
+                "SELECT id, key FROM tasks WHERE id = ANY(%s)", (list(tasks),)
+            )
+            self._keys |= {int(task): str(key) for task, key in await found.fetchall()}
 
     def volume_of(self, task: int) -> str:
-        return f"{self._name}-{self._database[:12]}-task-{task}"
+        return f"{self._name}-task-{task}-{self._keys[task][:16]}"
 
     def name_of(self, task: int, number: int) -> str:
         """Of the container and its network, which are made anew each time."""
@@ -524,7 +532,7 @@ class Workspaces:
         transaction is that of the lease of the task, so that only the worker that has the
         task opens its workspace, and takes it from one that had it before.
         """
-        await self._know_database()
+        await self._know(task)
         access = Pass.new(f"task{task}")
         async with (transaction or self.store.transaction)() as connection:
             found = await connection.execute(
@@ -676,7 +684,7 @@ class Workspaces:
     async def remove_old(self, after: timedelta) -> int:
         """Remove the workspaces of the tasks that have been over for so long, files and
         all. Gives how many there were."""
-        await self._know_database()
+        await self._know()
         only = json.dumps({"label": [f"mindo.database={self._database}"]})
         found = await self.docker.call("GET", "/volumes", query={"filters": only})
         tasks = {
@@ -690,8 +698,11 @@ class Workspaces:
                 (list(tasks), [str(one) for one in UNFINISHED], after),
             )
             over = {int(number) for (number,) in await rows.fetchall()}
+        await self._know(*over)
         removed = 0
         for task in sorted(over):
+            if tasks[task] != self.volume_of(task):
+                continue  # of a task that had this number before
             try:
                 await self._clear_before(task, None)
                 await self.docker.call("DELETE", f"/volumes/{tasks[task]}", fine=(404,))

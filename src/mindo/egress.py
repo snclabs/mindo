@@ -145,6 +145,8 @@ def may_be_reached(address: str) -> bool:
 def is_public(address: str) -> bool:
     """Whether an address is one of the internet, where everybody gets the same."""
     one = seen_as(address)
+    if isinstance(one, ipaddress.IPv6Address) and one.is_site_local:
+        return False
     return one.is_global and not one.is_multicast
 
 
@@ -451,7 +453,7 @@ class Egress:
         if host not in self._allowed:
             # The approver has seen a name. Whoever that name belongs to may have it stand
             # for a place inside, or for what is registered here: neither was approved.
-            registered = await self._registered_addresses(port)
+            registered = await self._registered_addresses(port, host, known)
             good = [one for one in good if self._public(one) and seen_as(one) not in registered]
         if not good:
             await self._note(known.task, host, False)
@@ -463,7 +465,7 @@ class Egress:
         raise _Refused("502 Bad Gateway", f"{host} does not answer.")
 
     async def _registered_addresses(
-        self, port: int
+        self, port: int, asked: str, known: _Known
     ) -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
         found: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
         for host in sorted(self._registered):
@@ -472,6 +474,7 @@ class Egress:
                     found.update(seen_as(one) for one in await self._resolve(host, port))
             except OSError, TimeoutError, UnicodeError:
                 _LOG.warning("no approved transfer is made: %s is not found", host)
+                await self._note(known.task, asked, False)
                 raise _Refused(
                     "502 Bad Gateway", "It cannot be told whether this leads to a registered host."
                 ) from None

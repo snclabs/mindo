@@ -101,6 +101,7 @@ def test_host_has_one_writing(host: str, plain: str) -> None:
         ("fe80::1%eth0", False),
         ("::ffff:127.0.0.1", False),
         ("::ffff:169.254.169.254", False),
+        ("2002:7f00:1::", False),
     ],
 )
 def test_ac_014_4_name_that_stands_for_this_machine_is_kept_out(address: str, good: bool) -> None:
@@ -561,6 +562,7 @@ def test_ac_014_4_networks_of_the_proxy_itself_are_kept_out(
         ("::ffff:10.0.0.1", False),
         ("64:ff9b::a00:1", False),
         ("2002:a00:1::", False),
+        ("fec0::1", False),
         ("224.0.0.1", False),
     ],
 )
@@ -593,7 +595,7 @@ async def test_ac_014_4_approved_name_leads_to_no_place_inside(world: World) -> 
         assert (await get(port, "http://granted.test/", access=access)).endswith(b"hi")
         assert (await get(port, "http://open.test/")).endswith(b"hi")
     assert world.connected == [("93.184.216.34", 80), ("10.9.9.9", 80)]
-    assert [allowed for _, _, allowed in await world.log()] == [False] * 4 + [True] * 3
+    assert [allowed for _, _, allowed in await world.log()] == [False] * 5 + [True] * 3
 
 
 @pytest.mark.docker

@@ -31,7 +31,7 @@ from mindo.sandbox import (
     _unpack,
     inside,
 )
-from mindo.store import Store, migrate
+from mindo.store import Store, StoreError, migrate
 from mindo.tools import Registry
 from mindo.tools.workspace import workspace_tools
 
@@ -513,12 +513,16 @@ async def test_files_of_another_database_under_the_same_name_are_not_shown(world
     ours = await world.open()
     await ours.write("ours", b"x")
     ((identity,),) = await world.rows("SELECT id FROM identity")
-    await world.rows("UPDATE identity SET id = 'other' RETURNING 1")  # a database made anew
+    ((key,),) = await world.rows("SELECT key FROM tasks WHERE id = 1")
+    # As in a database that was made anew.
+    await world.rows("UPDATE identity SET id = 'other' RETURNING 1")
+    await world.rows("UPDATE tasks SET key = 'another' WHERE id = 1 RETURNING 1")
     theirs = await world.another().open(1, IMAGE)
     with pytest.raises(NotInWorkspace, match="no file"):
         await theirs.read("ours")
     await theirs.write("theirs", b"y")
     await world.rows(f"UPDATE identity SET id = '{identity}' RETURNING 1")  # noqa: S608
+    await world.rows(f"UPDATE tasks SET key = '{key}' WHERE id = 1 RETURNING 1")  # noqa: S608
     assert await ours.read("ours") == b"x"
     await (await world.another().open(1, IMAGE)).close()
     assert await theirs.read("theirs") == b"y"
@@ -792,6 +796,7 @@ async def test_proxy_that_cannot_be_taken_off_keeps_the_network(tmp_path: Path) 
 
     there: Any = Nothing()
     workspaces = Workspaces(there, Odd(str(tmp_path / "none")), proxy="p", name="n")
+    workspaces._keys[1] = "k"
     with pytest.raises(DockerError, match="on fire"):
         await workspaces.clear(1, 2)
     name = workspaces.name_of(1, 2)
@@ -825,3 +830,33 @@ async def test_two_commands_at_once_are_run_one_after_the_other(world: World) ->
     slow = "echo in >> order; sleep 0.5; echo out >> order"
     await asyncio.gather(workspace.run(slow), workspace.run(slow))
     assert (await workspace.read("order")).split() == [b"in", b"out"] * 2
+
+
+@pytest.mark.docker
+async def test_database_that_was_set_back_shows_no_files_of_an_earlier_task(world: World) -> None:
+    """Number 2 is given out a second time, to somebody else."""
+    workspace = await world.open(2)
+    await workspace.write("theirs", b"x")
+    await workspace.close()
+    await world.rows("DELETE FROM sandboxes RETURNING 1")
+    await world.rows("DELETE FROM tasks WHERE id = 2 RETURNING 1")
+    await world.rows(
+        "INSERT INTO tasks (id, kind, requester_key, status) OVERRIDING SYSTEM VALUE"
+        " VALUES (2, 'request', 'r2', 'running') RETURNING 1"
+    )
+    again = await world.open(2)
+    assert await again.listing() == "total 0\n"
+    await again.close()
+    await world.rows(
+        "UPDATE tasks SET status = 'done', updated_at = now() - interval '9 days' RETURNING 1"
+    )
+    assert await world.another().remove_old(timedelta(days=7)) <= 1
+    left = docker("volume", "ls", "-q", "--filter", f"label=mindo.instance={NAME}").split()
+    assert world.workspaces.volume_of(2) not in left
+
+
+@pytest.mark.docker
+async def test_database_without_a_name_opens_no_workspace(world: World) -> None:
+    await world.rows("DELETE FROM identity RETURNING 1")
+    with pytest.raises(StoreError, match="lost its name"):
+        await world.open()
