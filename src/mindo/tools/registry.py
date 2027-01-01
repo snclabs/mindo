@@ -165,7 +165,7 @@ class Registry:
             problem = self._failure(error, self._redactor_of(tool))
         if problem:  # raised here: the error of the tool may hold its secrets
             raise CannotLook(problem)
-        if found.status not in ("done", "not_done"):
+        if not isinstance(found, Found) or found.status not in ("done", "not_done"):
             return Found("unknown")
         try:
             return Found(found.status, self._shown(found.content, self._redactor_of(tool)))

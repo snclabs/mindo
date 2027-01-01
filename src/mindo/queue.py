@@ -175,6 +175,9 @@ class Lease:
         """The same in a transaction of this lease that does more."""
         return await self._store.record_in(connection, self.task, kind, actor, payload)
 
+    async def lock_events_in(self, connection: psycopg.AsyncConnection) -> None:
+        await self._store.lock_events_in(connection, self.task)
+
     async def begin_action_in(
         self, connection: psycopg.AsyncConnection, target: str, fingerprint: str
     ) -> int:

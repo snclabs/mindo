@@ -229,11 +229,7 @@ class Store:
     ) -> int:
         """The same in a transaction that does more, so that both are kept or neither."""
         kept = await asyncio.to_thread(self._kept, payload)
-        # One after the other until each is kept, so that an entry is never seen before one
-        # with a smaller id: whoever reads on from the last id would miss that one.
-        await connection.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended('task_events', %s))", (task_id,)
-        )
+        await self.lock_events_in(connection, task_id)
         found = await connection.execute(
             "INSERT INTO task_events (task_id, kind, actor, payload) VALUES (%s, %s, %s, %s)"
             " RETURNING id",
@@ -263,6 +259,16 @@ class Store:
             "UPDATE actions SET result = %s, result_at = clock_timestamp()"
             " WHERE id = %s AND result_at IS NULL",
             (kept, number),
+        )
+
+    async def lock_events_in(self, connection: psycopg.AsyncConnection, task_id: int) -> None:
+        """Nobody else adds to the record of this task until the end of the transaction.
+
+        One after the other until each is kept, so that an entry is never seen before one
+        with a smaller id: whoever reads on from the last id would miss that one.
+        """
+        await connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('task_events', %s))", (task_id,)
         )
 
     async def events(self, task_id: int, *, after: int = 0, most: int = 10_000) -> list[Event]:

@@ -34,11 +34,14 @@ _MOST_READ = 10_000
 # As JSON with nothing but ASCII in it. An entry of the journal can hold three times as much.
 _LONGEST_REPLY = 300_000
 _LONGEST_WHAT = 500
+# Numbers can be written at far greater length than the LLM wrote them.
+_LONGEST_ARGUMENTS = 500_000
 _MOST_BEGUN = 3  # a call that only reads is run again no more often than this
 _LONGEST_NOTE = 50_000
 _LOOKS = 3
 _WRITES = 10
 
+_TOO_MUCH = "The arguments of this call are too long. Do the work in smaller steps."
 _TOO_LONG = "Your reply was too long to be kept. Do the work in smaller steps."
 _NOT_DONE = (
     "mindo was stopped while this ran. It has been checked: it was not done. Make the call"
@@ -246,8 +249,11 @@ class Journal:
         await self._keep("note", "mindo", {"text": self._redactor.head(text, _LONGEST_NOTE)})
 
     async def replied(self, reply: Reply) -> None:
-        """Keep what the LLM has answered to conversation(). Its calls are run by go_on()."""
-        if not self._shown:
+        """Keep what the LLM has answered to conversation(). Its calls are run by go_on().
+
+        After an error it may be kept or not: a new Journal goes on from what there is."""
+        seen, self._shown = self._shown, 0
+        if not seen:
             raise RuntimeError("the LLM has been shown nothing that this could answer")
         calls = [
             {"id": call.id, "name": call.name, "arguments": call.arguments}
@@ -257,7 +263,7 @@ class Journal:
             "text": reply.message.content,
             "calls": calls,
             "finish": reply.finish,
-            "seen": self._shown,
+            "seen": seen,
             "input_tokens": reply.input_tokens,
             "output_tokens": reply.output_tokens,
         }
@@ -265,7 +271,6 @@ class Journal:
             cut = self._redactor.head(reply.message.content, 1_000)
             answer |= {"text": cut, "calls": [], "problem": _TOO_LONG}
         await self._keep("llm", "llm", answer)
-        self._shown = 0
 
     def _last_reply(self) -> tuple[Event | None, list[Event]]:
         """What the LLM said last, and all that came after it."""
@@ -318,9 +323,13 @@ class Journal:
     async def _run(
         self, reply: Event, call: ToolCall, arguments: Mapping[str, Any], approved: str | None
     ) -> Outcome | None:
+        if len(self._redactor.written(arguments, _LONGEST_ARGUMENTS + 1)) > _LONGEST_ARGUMENTS:
+            await self._result(call, "refused", _TOO_MUCH)
+            return None
         action: int | None = None
 
         async def look_for_words(connection: psycopg.AsyncConnection) -> None:
+            await self._lease.lock_events_in(connection)  # also those being written now
             found = await connection.execute(
                 "SELECT 1 FROM task_events WHERE task_id = %s AND kind = 'reply' AND id > %s",
                 (self._lease.task, reply.payload["seen"]),

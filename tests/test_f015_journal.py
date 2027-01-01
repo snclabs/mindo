@@ -777,3 +777,76 @@ async def test_ac_009_6_storm_does_nothing_twice(world: World, seed: int) -> Non
     assert world.target.looked > 0  # some were cut off while they ran
     await (await world.journal()).go_on()
     assert await world.rows("SELECT 1 FROM actions WHERE result_at IS NULL") == []
+
+
+@pytest.mark.ac("AC-009-4")
+async def test_ac_009_4_words_that_were_read_but_not_shown_to_the_llm_count_too(
+    world: World,
+) -> None:
+    journal = await world.journal()
+    journal.conversation()  # goes to the LLM
+    await world.says("reply", "취소!")
+    await journal.read()
+    await journal.replied(asks_for(("c1", "order", {"n": 1})))
+    assert await journal.go_on() == "llm"
+    assert world.target.done == []
+
+
+@pytest.mark.ac("AC-009-4")
+async def test_ac_009_4_words_that_are_just_being_written_are_waited_for(world: World) -> None:
+    journal = await world.journal()
+    await answers(journal, asks_for(("c1", "order", {"n": 1})))
+    async with world.store.transaction() as connection:
+        await world.store.record_in(connection, 1, "reply", "r1", {"text": "취소!"})
+        going = asyncio.create_task(journal.go_on())
+        await asyncio.sleep(0.3)
+    assert await going == "llm"
+    assert world.target.done == []
+    assert [status for status, _ in await world.results()] == ["not_begun"]
+
+
+async def test_arguments_that_grow_when_they_are_written_do_not_spoil_the_journal(
+    world: World,
+) -> None:
+    journal = await world.journal()
+    many = ",".join(["1e15"] * 58_000)
+    await answers(journal, asks_for(("c1", "order", f'{{"n": 1, "all": [{many}]}}')))
+    assert await journal.go_on() == "llm"
+    assert world.target.done == []
+    ((status, told),) = await world.results()
+    assert status == "refused"
+    assert "too long" in told
+
+
+async def test_reply_is_not_kept_twice_when_only_the_reading_failed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = await world.journal()
+    journal.conversation()
+
+    async def breaks(*given: Any, **more: Any) -> Any:
+        raise StoreError("gone")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.store, "events", breaks)
+        with pytest.raises(StoreError):
+            await journal.replied(asks_for(("c1", "order", {"n": 1})))
+    with pytest.raises(RuntimeError, match="shown nothing"):
+        await journal.replied(asks_for(("c1", "order", {"n": 1})))
+    assert await (await world.journal()).go_on() == "llm"
+    assert world.target.done == [1]
+
+
+async def test_find_that_gives_nothing_is_no_answer(world: World) -> None:
+    async def nothing(arguments: Mapping[str, Any], context: Any, since: datetime) -> Any:
+        return None
+
+    world.registry = Registry(HIDING)
+    world.registry.add(
+        Tool(ToolSpec("order", "", ANYTHING), "write", world.target.order, find=nothing)
+    )
+    journal = await world.journal()
+    await answers(journal, asks_for(("c1", "order", {"n": 1})))
+    world.target.stops = "after"
+    await stopped(journal)
+    assert await (await world.journal()).go_on() == "asked"
