@@ -212,6 +212,8 @@ class Intake:
                 await self._not_registered(connection, number, message)
             return
         if person is None:
+            if message.mentions_mindo or message.direct:
+                await self._stranger(connection, number, message)
             return
         await self._keep(connection, number, message, person, body)
 
@@ -268,6 +270,18 @@ class Intake:
             {"message": message.message},
         )
 
+    async def _stranger(
+        self, connection: psycopg.AsyncConnection, number: int, message: Incoming
+    ) -> None:
+        """Say that this person has no right to ask, and note who it was; not what."""
+        thread = message.thread or message.message
+        text = messages.no_right()
+        await outbox.put(connection, self._redactor, number, text, thread=thread)
+        detail = {"message": message.message}
+        await self._store.audit_in(
+            connection, "no_right", message.sender, message.conversation, detail
+        )
+
     async def _keep(
         self,
         connection: psycopg.AsyncConnection,
@@ -293,7 +307,8 @@ class Intake:
             body=body,
             quoted=message.quoted,
             thread=message.thread,
-            mentions_mindo=message.mentions_mindo,
+            # What is written to mindo alone is meant for it.
+            mentions_mindo=message.mentions_mindo or message.direct,
         )
         for file in message.files:
             name: Any = storable(self._redactor.head(file.name, 300))

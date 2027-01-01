@@ -101,7 +101,7 @@ class Store:
             open=False,
             configure=self._configure,
             # One that was lost while it lay here is replaced before it is handed out.
-            check=AsyncConnectionPool.check_connection,
+            check=self._alive,
             kwargs={"connect_timeout": _CONNECT_SECONDS},
         )
 
@@ -109,6 +109,17 @@ class Store:
     async def _configure(connection: psycopg.AsyncConnection) -> None:
         await connection.execute("SET TIME ZONE 'UTC'")
         await connection.commit()
+
+    @staticmethod
+    async def _alive(connection: psycopg.AsyncConnection) -> None:
+        """Raises when the connection is lost.
+
+        The check that comes with the pool switches the connection to autocommit for this,
+        and leaves it so when it is cancelled at that moment: from then on every statement
+        would be kept on its own, and no lock would last.
+        """
+        await connection.execute("SELECT 1")
+        await connection.rollback()
 
     async def open(self) -> None:
         """Connect. Raises StoreError when the database cannot be reached in time."""
@@ -145,6 +156,8 @@ class Store:
         try:
             async with limit, self._pool.connection() as connection:
                 limit.reschedule(asyncio.get_running_loop().time() + self._answer)
+                if connection.autocommit:
+                    raise StoreError("the connection does not keep a transaction together")
                 yield connection
                 if connection.info.transaction_status == TransactionStatus.INERROR:
                     # Someone has passed over an error. The database would undo all of it
@@ -294,6 +307,32 @@ class Store:
         )
         (number,) = await found.fetchone() or (0,)
         return int(number)
+
+    async def sort_message_in(
+        self,
+        connection: psycopg.AsyncConnection,
+        number: int,
+        triage: str,
+        *,
+        task: int | None = None,
+    ) -> None:
+        """Note what a message turned out to be. The words of one that is no request are
+        not kept."""
+        await connection.execute(
+            "UPDATE messages SET triage = %(triage)s, task_id = %(task)s,"
+            " body = CASE WHEN %(triage)s <> 'not_request' THEN body END,"
+            " quoted = CASE WHEN %(triage)s <> 'not_request' THEN quoted END"
+            " WHERE id = %(number)s",
+            {"number": number, "triage": triage, "task": task},
+        )
+
+    async def acknowledge_message_in(
+        self, connection: psycopg.AsyncConnection, number: int
+    ) -> None:
+        """Note that the sender has been shown that a message was taken in."""
+        await connection.execute(
+            "UPDATE messages SET acknowledged_at = now() WHERE id = %s", (number,)
+        )
 
     async def audited(self, *, after: int = 0, most: int = 10_000) -> list[Audited]:
         async with self.transaction() as connection:

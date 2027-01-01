@@ -28,6 +28,33 @@ def not_registered() -> str:
     )
 
 
+def no_right() -> str:
+    return "요청할 권한이 없어 일을 시작하지 않았습니다. 운영자에게 요청자 등록을 부탁해 주세요."
+
+
+def accepted() -> str:
+    return "접수했습니다."
+
+
+def accepted_without_llm() -> str:
+    return "접수했습니다. 지금은 LLM 을 쓸 수 없어, 돌아오면 처리하겠습니다."
+
+
+def understood(what: str) -> str:
+    line = " ".join(what.split())
+    line = line if len(line) <= 200 else line[:199] + "…"
+    return f"요청으로 이해하고 진행하겠습니다: {line}"
+
+
+def is_it_for_me(what: str) -> str:
+    about = f"(제가 이해한 내용: {what})" if what else ""
+    return f"제가 해 드릴 일인가요? {about}".strip() + chr(10) + "맞으면 이 스레드에 답해 주세요."
+
+
+def call_me() -> str:
+    return "답을 이해하지 못했습니다. 제가 할 일이면 저를 멘션해 주세요."
+
+
 def too_long(longest: int) -> str:
     return f"메시지가 너무 길어 앞의 {longest:,}자까지만 읽었습니다. 나머지는 나눠서 보내 주세요."
 

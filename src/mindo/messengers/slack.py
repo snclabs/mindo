@@ -594,7 +594,7 @@ class Slack:
     async def ack(self, message: Incoming) -> None:
         given = {"channel": message.conversation, "timestamp": message.message, "name": _SIGN}
         try:
-            await self._call("reactions.add", given)
+            await self._call("reactions.add", given, patient=False)
         except Refused as error:
             if error.code != "already_reacted":
                 raise

@@ -12,6 +12,7 @@ import psycopg
 # The version that deploy/compose.yaml uses, down to the build.
 IMAGE = "postgres@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 LABEL = "mindo.test.process"
+_MOST_DATABASES = 8
 PASSWORD = "Pg7Kx9Lm2Zq4Rt6Y"  # noqa: S105 - of a server that lives as long as the tests
 
 
@@ -53,6 +54,7 @@ class Server:
     def __init__(self, port: int, container: str) -> None:
         self.port = port
         self.container = container
+        self._made: list[str] = []
 
     @contextmanager
     def silent(self) -> Iterator[None]:
@@ -71,7 +73,11 @@ class Server:
             connection.execute(statement.encode())
 
     def new_database(self, template: str = "template1") -> str:
+        # It all lies in memory. Those of tests that are long over make room.
+        while len(self._made) >= _MOST_DATABASES:
+            self.run(f"DROP DATABASE IF EXISTS {self._made.pop(0)} WITH (FORCE)")
         name = f"t_{uuid.uuid4().hex}"
+        self._made.append(name)
         self.run(f"CREATE DATABASE {name} TEMPLATE {template}")
         return name
 
@@ -91,7 +97,7 @@ def server() -> Iterator[Server]:
         *("--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql"),
         *("--memory", "512m", "--cpus", "1"),
         *("-e", "POSTGRES_USER=mindo", "-e", f"POSTGRES_PASSWORD={PASSWORD}"),
-        *(IMAGE, "-c", "fsync=off", "-c", "max_connections=50"),
+        *(IMAGE, "-c", "fsync=off", "-c", "max_connections=50", "-c", "max_wal_size=64MB"),
     )
     try:
         port = int(docker("port", container, "5432/tcp").splitlines()[0].rpartition(":")[2])

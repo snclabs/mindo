@@ -33,6 +33,8 @@ class Played:
         self.asked: list[tuple[str, str, bool]] = []  # with whether it was begun before
         self.written: list[Incoming] = []  # what can be fetched
         self.direct: dict[str, str] = {}
+        self.acknowledged: list[Incoming] = []
+        self.ack_answers: list[Exception] = []
         self.closed: set[str | None] = set()  # conversations and threads that cannot be read
         self.ahead = timedelta(0)  # of the clock here
         self.answers: list[Exception] = []  # to the next ones that are to be sent
@@ -126,4 +128,6 @@ class FakeAdapter:
         return f"{len(self.played.sent)}.0"
 
     async def ack(self, message: Incoming) -> None:
-        return None
+        if self.played.ack_answers:
+            raise self.played.ack_answers.pop(0)
+        self.played.acknowledged.append(message)

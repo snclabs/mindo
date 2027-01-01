@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import random
 import re
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -35,6 +36,7 @@ RELEASED = {
     1: "efc33f38ada87df7fe694d4419ef1abec89ed334305024dfd477a2899a07ff0b",
     2: "d76fca241261b569d066b3747be42576e79ba3e26548179a1b05a85ebe2fee80",
     3: "9e263a79c48bbaa8c7c2e2a57a9db06134cf728e4729849189688d73d4a28266",
+    4: "14ee872e0909c980fcd7e922e63776df5c77d762772f2b86080acac61c1254c4",
 }
 
 
@@ -674,3 +676,48 @@ async def test_old_task_can_be_removed_with_its_sandbox(store: Store) -> None:
         await connection.execute("DELETE FROM tasks WHERE id = %s", (task,))
         found = await connection.execute("SELECT count(*) FROM sandboxes")
         assert await found.fetchone() == (0,)
+
+
+@pytest.mark.docker
+async def test_transaction_holds_together_also_after_one_was_cancelled(
+    postgres: Server, database: str
+) -> None:
+    # A connection that is left in autocommit keeps every statement on its own.
+    store = Store(postgres.url(database), REDACTOR, most_connections=2)
+    await store.open()
+    task = await new_task(store)
+    rng = random.Random(1)
+
+    async def half(number: int) -> None:
+        async with store.transaction() as connection:
+            await store.record_in(connection, task, "report", "mindo", number)
+            await store.record_in(connection, task, "report", "mindo", number)
+            if number % 3 == 0:
+                raise ValueError("undone")
+
+    try:
+        for number in range(400):
+            work = asyncio.create_task(half(number))
+            await asyncio.sleep(rng.random() * 0.004)
+            if rng.random() < 0.5:
+                work.cancel()
+            await asyncio.wait([work])
+        kept = [event.payload for event in await store.events(task)]
+    finally:
+        await store.close()
+
+    assert kept
+    assert all(kept.count(number) == 2 and number % 3 for number in set(kept))
+
+
+@pytest.mark.docker
+async def test_no_connection_is_ever_switched_to_autocommit(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refused(self: Any, value: bool) -> None:
+        raise AssertionError("switched to autocommit")
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "set_autocommit", refused)
+
+    for _ in range(3):
+        await store.audit("started", "mindo")
