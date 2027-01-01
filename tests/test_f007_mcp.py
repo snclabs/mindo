@@ -364,11 +364,13 @@ async def test_ac_003_2_server_over_http_that_stops_is_reported_and_reached_agai
         await until(lambda: connections.status()["wiki"].state == "down")
 
         assert gone["error"] == "connection"
+        await until(lambda: len(events.seen) >= 1)
         assert events.seen == [("wiki", "down")]
 
         async with served(http_app(), port):
             await until(lambda: connections.status()["wiki"].state == "connected")
             assert await content_of(registry, "mcp.wiki.search", query="y") == "wiki: results for y"
+            await until(lambda: len(events.seen) >= 2)
             assert events.seen == [("wiki", "down"), ("wiki", "connected")]
     finally:
         await connections_and_registry.__aexit__(None, None, None)
@@ -430,11 +432,13 @@ async def test_ac_003_2_server_that_begins_to_refuse_is_reported_until_it_does_n
             await until(lambda: connections.status()["wiki"].state == "down")
 
             assert f"HTTP {status}" in refused["detail"]
+            await until(lambda: len(events.seen) >= 1)
             assert f"HTTP {status}" in events.details[0]
 
             refusing = False
             await until(lambda: connections.status()["wiki"].state == "connected")
             assert await content_of(registry, "mcp.wiki.search", query="y") == "wiki: results for y"
+            await until(lambda: len(events.seen) >= 2)
             assert events.seen == [("wiki", "down"), ("wiki", "connected")]
 
 
@@ -801,6 +805,7 @@ async def test_ac_003_2_server_that_goes_away_in_a_call_is_reported_and_reached_
         again = await content_of(registry, "mcp.wiki.search", query="back")
 
         assert again == "wiki: results for back"
+        await until(lambda: len(events.seen) >= 2)
         assert events.seen == [("wiki", "down"), ("wiki", "connected")]
 
 
@@ -964,9 +969,11 @@ async def test_ac_003_2_server_that_goes_away_while_idle_is_noticed() -> None:
 
         made[0].broken = True
         await until(lambda: ("wiki", "down") in events.seen)
-        await until(lambda: connections.status()["wiki"].state == "connected")
+        # It is told of after the state is there to be seen.
+        await until(lambda: len(events.seen) == 2)
 
         assert len(made) == 2
+        assert connections.status()["wiki"].state == "connected"
         assert events.seen == [("wiki", "down"), ("wiki", "connected")]
 
 
