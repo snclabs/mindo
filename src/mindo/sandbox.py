@@ -687,25 +687,26 @@ class Workspaces:
         await self._know()
         only = json.dumps({"label": [f"mindo.database={self._database}"]})
         found = await self.docker.call("GET", "/volumes", query={"filters": only})
-        tasks = {
-            int(one["Labels"]["mindo.task"]): str(one["Name"])
+        # There may be two for one number, when the database was set back.
+        volumes = {
+            str(one["Name"]): int(one["Labels"]["mindo.task"])
             for one in found.json().get("Volumes") or []
         }
         async with self.store.transaction() as connection:
             rows = await connection.execute(
                 "SELECT t.id FROM tasks t WHERE t.id = ANY(%s) AND NOT t.status = ANY(%s)"
                 " AND t.updated_at <= now() - %s",
-                (list(tasks), [str(one) for one in UNFINISHED], after),
+                (list(volumes.values()), [str(one) for one in UNFINISHED], after),
             )
             over = {int(number) for (number,) in await rows.fetchall()}
         await self._know(*over)
         removed = 0
         for task in sorted(over):
-            if tasks[task] != self.volume_of(task):
-                continue  # of a task that had this number before
+            if self.volume_of(task) not in volumes:
+                continue
             try:
                 await self._clear_before(task, None)
-                await self.docker.call("DELETE", f"/volumes/{tasks[task]}", fine=(404,))
+                await self.docker.call("DELETE", f"/volumes/{self.volume_of(task)}", fine=(404,))
                 removed += 1
             except DockerError as error:  # the next time
                 _LOG.warning("the workspace of task %s is not removed: %s", task, error)
