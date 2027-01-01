@@ -9,7 +9,6 @@ from mindo.tasks import UNFINISHED, TaskStatus
 
 _MOST = 10
 _LONGEST_TITLE = 100
-_MOST_STEPS = 10
 
 # Of every task its place among those that wait for their turn.
 _TASKS = """
@@ -53,7 +52,7 @@ async def of_task(connection: psycopg.AsyncConnection, task: int) -> str:
         task,
         messages.state_of(TaskStatus(status), place),
         _steps(plan, "doing"),
-        _steps(plan, "left")[:_MOST_STEPS],
+        _steps(plan, "left"),
         planned=bool(plan),
     )
 

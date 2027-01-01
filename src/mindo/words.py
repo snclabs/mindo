@@ -9,7 +9,8 @@ _AROUND = " .,:;!?~…。、"
 
 
 def _plain(text: str) -> str:
-    shown = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    # People do not agree on where a space goes: it makes no difference.
+    shown = "".join(unicodedata.normalize("NFKC", text).casefold().split())
     return shown.strip(_AROUND)
 
 

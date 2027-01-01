@@ -2,6 +2,7 @@
 
 from mindo.tasks import TaskStatus
 
+_MOST_STEPS = 10
 _NAMES = {"api": "API", "web": "웹 화면", "desktop": "앱 화면"}
 _STATES = {
     TaskStatus.RUNNING: "진행 중입니다",
@@ -105,7 +106,9 @@ def how_it_stands(
     lines = [f"작업 {task}: {state}"]
     lines += [f"지금: {step}" for step in doing]
     if left:
-        lines += ["남은 계획:", *(f"- {step}" for step in left)]
+        lines += ["남은 계획:", *(f"- {step}" for step in left[:_MOST_STEPS])]
+        if len(left) > _MOST_STEPS:
+            lines.append(f"그 밖에 {len(left) - _MOST_STEPS}단계 더 있습니다.")
     elif not planned:
         lines.append("아직 계획을 세우는 중입니다.")
     return "\n".join(lines)

@@ -34,6 +34,7 @@ _TRIES = 2
 _HEARD_LATELY = 600.0
 _MOST_SIGNS_TRIED = 5
 _SIGN_SECONDS = 10.0
+_LOCK_MILLISECONDS = 2_000
 _TRIES_OF_ONE = 5
 _LONGEST_PUT_OFF = 600.0
 
@@ -281,7 +282,8 @@ class Triage:
             # One that is only dealt with now, but was written first, is no later word.
             kind = "earlier" if thread.earlier else "reply"
             # Before the word is added to the record: a worker takes the two in this order.
-            await back_in_line(connection, thread.task, TaskStatus.WAITING_ANSWER)
+            if not thread.earlier:  # written before the task began, it answers nothing
+                await back_in_line(connection, thread.task, TaskStatus.WAITING_ANSWER)
             await self._store.record_in(connection, thread.task, kind, row.sender, said)
             await self._store.sort_message_in(connection, row.id, "n/a", task=thread.task)
         elif row.sender not in self._may_ask:
@@ -306,6 +308,8 @@ class Triage:
     async def _look(self, connection: psycopg.AsyncConnection, row: _Row) -> _Thread | None:
         """Lock the thread of a message until the end of this transaction, and see how it
         stands with it; None when the message was dealt with meanwhile."""
+        # Where somebody else holds on to it, this message comes again and others go on.
+        await connection.execute(f"SET LOCAL lock_timeout = {_LOCK_MILLISECONDS}".encode())
         await connection.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended('thread ' || %s, %s))",
             (row.thread, row.conversation_id),

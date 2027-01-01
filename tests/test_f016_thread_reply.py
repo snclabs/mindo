@@ -4,6 +4,7 @@ import asyncio
 import json
 import random
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -405,3 +406,69 @@ async def test_ac_013_3_place_in_line_counts_only_those_that_wait(world: World) 
     await world.comes("상태", thread=thread)
     await world.triage.accept_due()
     assert "대기 순서는 1번째" in await told(world)
+
+
+@pytest.mark.ac("AC-013-3")
+async def test_ac_013_3_question_is_answered_once(world: World) -> None:
+    _, thread = await a_task(world)
+    await world.comes("상태", thread=thread)
+    await world.comes("@mindo 상태", mentions_mindo=True)
+    for _ in range(3):
+        await world.triage.accept_due()
+    assert len(await world.said()) == 2
+
+
+@pytest.mark.ac("AC-008-8")
+async def test_ac_008_8_task_that_is_held_on_to_holds_up_no_other_message(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mindo.triage._LOCK_MILLISECONDS", 100)
+    task, thread = await a_task(world)
+    await world.comes("표로", thread=thread)
+    await world.comes("다른 일", mentions_mindo=True)
+    async with world.store.transaction() as connection:
+        await connection.execute("SELECT 1 FROM tasks FOR UPDATE")
+        async with asyncio.timeout(2):
+            await world.triage.accept_due()
+        assert len(await world.tasks()) == 2
+    await asyncio.sleep(0.05)
+    await world.triage.accept_due()
+    assert await heard(world, task) == [("reply", "표로")]
+
+
+@pytest.mark.ac("AC-008-8")
+async def test_ac_008_8_what_was_written_before_the_request_is_no_answer(world: World) -> None:
+    task, thread = await a_task(world)
+    await set_to(world, task, "waiting_answer")
+    sooner = datetime.now(UTC) - timedelta(minutes=5)
+    await world.comes("8월 걸로", thread=thread, sent_at=sooner)
+    await world.triage.accept_due()
+    assert await heard(world, task) == [("earlier", "8월 걸로")]
+    assert await status_of(world, task) == "waiting_answer"
+
+
+@pytest.mark.ac("AC-013-3")
+async def test_ac_013_3_long_plan_says_that_there_is_more(world: World) -> None:
+    task, thread = await a_task(world)
+    steps = [{"text": f"단계 {number}", "state": "left"} for number in range(14)]
+    await set_to(world, task, "running", {"steps": steps})
+    await world.comes("진행상황", thread=thread)
+    await world.triage.accept_due()
+    text = await told(world)
+    assert "단계 9" in text
+    assert "단계 10" not in text
+    assert "4단계 더" in text
+
+
+@pytest.mark.ac("AC-013-3")
+async def test_ac_013_3_registered_conversation_of_two_is_one_where_they_are_alone(
+    world: World,
+) -> None:
+    await world.rows(
+        "INSERT INTO conversations (messenger, external_id, kind, watch)"
+        " VALUES ('work', 'G1', 'one_to_one', true) RETURNING 1"
+    )
+    await a_task(world, "채널에서 부탁한 일")
+    await world.comes("@mindo 상태", conversation="G1", mentions_mindo=True)
+    await world.triage.accept_due()
+    assert "채널에서 부탁한 일" in await told(world)
