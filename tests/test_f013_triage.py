@@ -1378,3 +1378,31 @@ async def test_ac_008_1_what_waits_in_another_thread_is_left_alone(world: World)
     await world.comes("주문", mentions_mindo=True)
     await world.triage.accept_due()
     assert await world.sorted_as() == [("pending", "다른 이야기"), ("request", "주문")]
+
+
+@pytest.mark.ac("AC-008-1", "AC-008-2")
+async def test_ac_008_1_same_number_in_another_conversation_is_another_thread(
+    world: World,
+) -> None:
+    """Some messengers number the messages of every conversation from one on."""
+    await world.comes("점심 좀 주문해 주면")
+    world.count = 0
+    sooner = NOW - timedelta(minutes=5)
+    await world.comes("급여 좀 정리해 줘", direct=True, conversation="D1", sent_at=sooner)
+
+    await world.triage.accept_due()
+    assert await world.sorted_as() == [
+        ("pending", "점심 좀 주문해 주면"),
+        ("request", "급여 좀 정리해 줘"),
+    ]
+    world.judges("request", "점심")
+    await world.triage.sort_due()
+
+    assert [(body, thread) for _, body, thread, _ in await world.tasks()] == [
+        ("급여 좀 정리해 줘", "1.1"),
+        ("점심 좀 주문해 주면", "1.1"),
+    ]
+    assert "급여" not in json.dumps(world.llm.requests, ensure_ascii=False)
+    for task, other in ((1, "점심"), (2, "급여")):
+        (event,) = await world.store.events(task)
+        assert other not in json.dumps(event.payload, ensure_ascii=False)
