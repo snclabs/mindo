@@ -1,5 +1,6 @@
 """Messages that are one of a few agreed phrases, and nothing besides."""
 
+import re
 import unicodedata
 from collections.abc import Sequence
 
@@ -21,3 +22,8 @@ def is_all(text: str, phrases: Sequence[str], mentions_mindo: bool) -> bool:
     if mentions_mindo:
         said = _plain(said.removeprefix(_MINDO).removesuffix(_MINDO))
     return bool(said) and said in {_plain(one) for one in phrases}
+
+
+def is_answer_to_approval(text: str) -> bool:
+    """Whether a message could be taken for the answer of an approver."""
+    return re.fullmatch(r"(승인|거절)\d*", _plain(text)) is not None

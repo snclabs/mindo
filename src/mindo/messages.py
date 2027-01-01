@@ -124,3 +124,50 @@ def under_way(lines: list[str], more: int) -> str:
     if more > 0:
         said.append(f"그 밖에 {more}개 더 있습니다.")
     return "\n".join(said)
+
+
+def the_plan(goal: str, criteria: list[str], steps: list[str]) -> str:
+    return "\n".join(
+        [
+            f"이렇게 진행하겠습니다: {goal}",
+            "완료 조건:",
+            *(f"- {one}" for one in criteria),
+            "단계:",
+            *(f"{number}. {one}" for number, one in enumerate(steps, 1)),
+        ]
+    )
+
+
+def a_question(question: str) -> str:
+    return f"{question}\n(이 스레드에 답해 주시면 이어서 하겠습니다.)"
+
+
+def finished(report: str, checked: list[tuple[str, str]]) -> str:
+    lines = [f"- {criterion}: {why}" for criterion, why in checked]
+    return "\n".join([report, "", "확인한 것:", *lines])
+
+
+def failed(done: str, why: str, needed: str | None) -> str:
+    lines = ["작업을 끝내지 못했습니다.", f"한 일: {done}", f"원인: {why}"]
+    lines.append(f"필요한 것: {needed or '원인을 확인한 뒤 다시 요청해 주세요.'}")
+    return "\n".join(lines)
+
+
+def not_shown_to_be_done(report: str, problems: list[str]) -> str:
+    return failed(
+        report,
+        "다 됐는지 확인하지 못했습니다. " + " ".join(problems),
+        "위 내용을 확인해 주시고, 모자란 것이 있으면 다시 요청해 주세요.",
+    )
+
+
+def so_far(done: list[str]) -> str:
+    return ", ".join(done) if done else "끝낸 단계가 없습니다."
+
+
+def llm_does_nothing(said: str) -> str:
+    return f"LLM 이 일을 이어가지 않았습니다. 마지막 말: {said or '(없음)'}"
+
+
+def mindo_is_in_trouble(error: str) -> str:
+    return f"mindo 안에서 오류가 났습니다: {error}"

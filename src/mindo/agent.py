@@ -1,0 +1,514 @@
+"""The work on a task: plan, carry out, check, report.
+
+The LLM decides what to do next, and mindo does it. Nothing that happens is kept in memory
+alone: the work goes on from the journal and the row of the task, whoever does it.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any
+
+import psycopg
+
+from mindo import messages
+from mindo.journal import Journal, NeedsApproval, Steered, result_numbers
+from mindo.llm import LlmClient, LlmRejected, LlmUnavailable, Message, Reply, ToolSpec
+from mindo.llm.calls import reply_problem
+from mindo.messengers import outbox
+from mindo.prompt import instructions
+from mindo.queue import Lease, LeaseLost
+from mindo.redact import Redactor
+from mindo.sandbox import Workspace, Workspaces
+from mindo.store import Event, Store, StoreError, storable
+from mindo.tasks import TaskStatus
+from mindo.tools import Registry, Tool
+from mindo.words import is_answer_to_approval
+
+_LOG = logging.getLogger(__name__)
+_MOST_FAILED_CHECKS = 3
+_MOST_IDLE = 3  # replies in a row that do nothing
+_MOST_TROUBLE = 3
+_LONGEST_CONVERSATION = 400_000  # characters
+_SHORTEST_CONVERSATION = 25_000
+_LONGEST_WAIT = 300.0
+_LEFT_OUT = "(this result is left out here, as it was long ago; get it again if it is needed)"
+_NO_PLAN = (
+    "There is no plan yet. Call plan first, or ask when something is missing. Until then you"
+    " can only read."
+)
+_USE_A_TOOL = "Nobody sees what you write here. Go on with a tool: finish when it is done."
+_SHORT = {"type": "string", "pattern": r"\S", "maxLength": 300}  # with something in it
+_TEXT = _SHORT | {"maxLength": 20_000}
+# Three of these have to fit into one message.
+_PART = _SHORT | {"maxLength": 8_000}
+
+
+def _tool(name: str, description: str, required: Sequence[str], **properties: Any) -> Tool:
+    async def never(arguments: Mapping[str, Any], context: Any) -> Any:
+        raise RuntimeError("the work on a task does this by itself")
+
+    parameters = {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+    return Tool(ToolSpec(name, description, parameters), "read", never)
+
+
+def _some(item: Mapping[str, Any], most: int) -> dict[str, Any]:
+    return {"type": "array", "items": item, "minItems": 1, "maxItems": most}
+
+
+_EVIDENCE = {
+    "type": "object",
+    "properties": {
+        "criterion": {"type": "integer", "minimum": 1},
+        "results": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+        "why": _SHORT,
+    },
+    "required": ["criterion", "results", "why"],
+    "additionalProperties": False,
+}
+# With these the LLM steers the task itself. They are in the registry so that the LLM is
+# offered them and its calls are checked; what they do is done below.
+STEERING = (
+    _tool(
+        "plan",
+        "Set down what is to come of the task and how you go about it. It is shown to whoever"
+        " asked. Call it again when the plan has to change.",
+        ["goal", "done_criteria", "steps"],
+        goal=_SHORT,
+        done_criteria=_some(_SHORT, 10),
+        steps=_some(_SHORT, 20),
+    ),
+    _tool(
+        "step",
+        "Say that you begin a step of the plan, or have finished it. Steps count from 1.",
+        ["number", "state"],
+        number={"type": "integer", "minimum": 1},
+        state={"enum": ["doing", "done"]},
+    ),
+    _tool(
+        "ask",
+        "Ask whoever asked for the task one question, and wait for the answer.",
+        ["question"],
+        question=_SHORT | {"maxLength": 2_000},
+    ),
+    _tool(
+        "reply",
+        "Write a message to the thread of the task while you work on it.",
+        ["text"],
+        text=_TEXT,
+    ),
+    _tool(
+        "finish",
+        "The task is done. Give the answer or what came of it, and for every criterion the"
+        " results that show that it is met. It is checked, and then reported.",
+        ["report", "evidence"],
+        report=_TEXT,
+        evidence=_some(_EVIDENCE, 10),
+    ),
+    _tool(
+        "give_up",
+        "The task cannot be done. Say what you have done, why it does not work, and what is"
+        " needed. It is reported.",
+        ["done", "why", "needed"],
+        done=_PART,
+        why=_PART,
+        needed=_PART,
+    ),
+)
+
+
+_STEERED = frozenset(tool.spec.name for tool in STEERING)
+
+
+@dataclass(frozen=True)
+class _Standing:
+    """The row of a task, as far as the work on it goes by it."""
+
+    created_at: datetime
+    conversation: int | None
+    thread: str | None
+    plan: dict[str, Any] | None
+    criteria: tuple[str, ...]
+    failed_checks: int
+
+
+class TaskContext:
+    """What a tool gets to know of the task a call belongs to."""
+
+    def __init__(self, task: int, open_workspace: Callable[[], Awaitable[Workspace]]) -> None:
+        self.task = task
+        self._open = open_workspace
+        self._workspace: Workspace | None = None
+        self._one = asyncio.Lock()
+
+    async def workspace(self) -> Workspace:
+        """The workspace, which is opened when it is first needed."""
+        async with self._one:
+            if self._workspace is None:
+                self._workspace = await self._open()
+            return self._workspace
+
+    async def close(self) -> None:
+        if self._workspace is not None:
+            workspace, self._workspace = self._workspace, None
+            await workspace.close()
+
+
+async def workspace_of(context: Any) -> Workspace:
+    """For the tools of the workspace: that of the task the call belongs to."""
+    if not isinstance(context, TaskContext):
+        raise RuntimeError("this call belongs to no task")
+    return await context.workspace()
+
+
+def fitted(said: Sequence[Message], longest: int) -> list[Message]:
+    """The conversation with its oldest results left out until it is no longer than that.
+    What people have said stays, and so does what was called; and what has come of the last
+    reply, which the LLM has not seen yet."""
+    left = sum(
+        len(one.content) + sum(len(call.arguments) for call in one.tool_calls) for one in said
+    )
+    shown = list(said)
+    last = max((n for n, one in enumerate(said) if one.role == "assistant"), default=len(said))
+    for place, one in enumerate(shown[:last]):
+        if left <= longest:
+            break
+        if one.role == "tool" and len(one.content) > len(_LEFT_OUT):
+            left -= len(one.content) - len(_LEFT_OUT)
+            shown[place] = Message("tool", _LEFT_OUT, tool_call_id=one.tool_call_id)
+    return shown
+
+
+class _Work:
+    """The work on one task, for as long as this worker has it."""
+
+    def __init__(self, agent: Agent, lease: Lease) -> None:
+        self._agent = agent
+        self._lease = lease
+        self._standing: _Standing
+        self._longest = _LONGEST_CONVERSATION
+        self.context = TaskContext(lease.task, self._open)
+        self._journal = Journal(
+            lease,
+            agent.registry,
+            agent.redactor,
+            context=self.context,
+            pause=agent.pause,
+            steers={
+                "plan": self._plan,
+                "step": self._step,
+                "ask": self._ask,
+                "reply": self._reply,
+                "finish": self._finish,
+                "give_up": self._give_up,
+            },
+            hold_back=lambda: _NO_PLAN if self._standing.plan is None else None,
+        )
+
+    async def _open(self) -> Workspace:
+        if self._agent.workspaces is None:
+            raise RuntimeError("there are no workspaces here")
+        return await self._agent.workspaces.open(
+            self._lease.task, self._agent.image, self._lease.transaction
+        )
+
+    async def _look(self) -> None:
+        async with self._agent.store.transaction() as connection:
+            found = await connection.execute(
+                "SELECT created_at, conversation_id, thread_ref, plan, done_criteria,"
+                " verify_failures FROM tasks WHERE id = %s",
+                (self._lease.task,),
+            )
+            row = await found.fetchone()
+        if row is None:
+            raise LeaseLost(f"task {self._lease.task} is gone")
+        self._standing = _Standing(row[0], row[1], row[2], row[3], tuple(row[4] or ()), row[5])
+
+    async def go(self) -> None:
+        """Until the task is over, or waits for somebody."""
+        while True:
+            await self._look()
+            came = await self._journal.go_on()
+            if came in ("asked", "over"):
+                return
+            if isinstance(came, NeedsApproval):
+                await self._journal.refuse(came.call, "No approval can be asked for here yet.")
+            elif await self._is_idle():
+                return
+            else:
+                await self._journal.replied(await self._next())
+
+    async def _is_idle(self) -> bool:
+        """See to replies that do nothing. Gives True when there were too many of them, and
+        the task is over."""
+        events = await self._journal.read()
+        idle = []
+        for event in reversed(events):
+            if event.kind == "llm" and not event.payload["calls"]:
+                idle.append(event)
+            elif event.kind != "note":
+                break
+        if len(idle) >= _MOST_IDLE:
+            await self._fail(messages.llm_does_nothing(self._short(idle[0].payload["text"])))
+            return True
+        if idle and events[-1].kind != "note":
+            last = idle[0].payload
+            reply = Reply(Message("assistant", last["text"]), last["finish"])
+            await self._journal.note(reply_problem(reply) or _USE_A_TOOL)
+        return False
+
+    def _short(self, text: str) -> str:
+        return " ".join(self._agent.redactor.head(text, 300).split())
+
+    async def _next(self) -> Reply:
+        """What the LLM wants to be done next. While it is away it is waited for."""
+        wait = self._agent.first_wait
+        while True:
+            said = [
+                Message("system", instructions(self._lease.task, self._standing.created_at)),
+                *fitted(self._journal.conversation(), self._longest),
+            ]
+            try:
+                return await self._agent.llm.chat(said, self._agent.registry.specs())
+            except LlmUnavailable as error:
+                _LOG.warning("task %s waits for the LLM: %s", self._lease.task, error)
+                await asyncio.sleep(max(wait, min(error.retry_after or 0.0, _LONGEST_WAIT)))
+                wait = min(wait * 2, _LONGEST_WAIT)
+                await self._journal.read()  # somebody may have written meanwhile
+            except LlmRejected:
+                # Most often there is too much of it; with less it may be taken.
+                if self._longest <= _SHORTEST_CONVERSATION:
+                    raise
+                self._longest //= 2
+
+    # What the LLM does with the task itself.
+
+    async def _say(self, connection: psycopg.AsyncConnection, text: str) -> None:
+        where = self._standing.conversation
+        if where is None:
+            _LOG.error("task %s has nowhere to say: %s", self._lease.task, self._short(text))
+            return
+        await outbox.put(
+            connection,
+            self._agent.redactor,
+            where,
+            text,
+            thread=self._standing.thread,
+            task=self._lease.task,
+        )
+
+    def _as_kept(self, text: str) -> str:
+        """The text as it comes back from the database, so that the two can be compared."""
+        return storable(self._agent.redactor.text(text))
+
+    async def _plan(self, given: Mapping[str, Any]) -> Steered:
+        before = self._standing.plan or {}
+        goal, *criteria = (self._as_kept(one) for one in (given["goal"], *given["done_criteria"]))
+        stood = {one["text"]: one["state"] for one in before.get("steps", [])}
+        steps = [
+            {"text": step, "state": stood.get(step, "left")}
+            for step in map(self._as_kept, given["steps"])
+        ]
+        plan = {"goal": goal, "steps": steps}
+        new = before.get("goal") != plan["goal"] or list(self._standing.criteria) != criteria
+
+        async def note(connection: psycopg.AsyncConnection) -> None:
+            await self._agent.store.plan_in(connection, self._lease.task, plan, criteria)
+            if new:
+                shown = messages.the_plan(goal, criteria, [one["text"] for one in steps])
+                await self._say(connection, shown)
+            self._standing = replace(self._standing, plan=plan, criteria=tuple(criteria))
+
+        return Steered("done", "The plan is set down. Go on with the first step.", note)
+
+    async def _step(self, given: Mapping[str, Any]) -> Steered:
+        plan = self._standing.plan
+        number = int(given["number"])  # 1.0 is a whole number to JSON too
+        if plan is None or number > len(plan["steps"]):
+            return Steered("refused", "There is no such step in the plan.")
+
+        async def note(connection: psycopg.AsyncConnection) -> None:
+            plan["steps"][number - 1]["state"] = given["state"]
+            await self._agent.store.plan_in(connection, self._lease.task, plan)
+
+        return Steered("done", f"Step {number} is {given['state']}.", note)
+
+    async def _ask(self, given: Mapping[str, Any]) -> Steered:
+        if self._standing.conversation is None:
+            why = "There is nobody to ask. Decide it yourself, or call give_up."
+            return Steered("refused", why)
+
+        async def ask(connection: psycopg.AsyncConnection) -> None:
+            await self._say(connection, messages.a_question(given["question"]))
+
+        said = "It was asked. The answer comes below."
+        return Steered("done", said, ask, TaskStatus.WAITING_ANSWER)
+
+    async def _reply(self, given: Mapping[str, Any]) -> Steered:
+        if is_answer_to_approval(given["text"]):
+            return Steered("forbidden", "mindo does not write what an approver would answer.")
+
+        async def say(connection: psycopg.AsyncConnection) -> None:
+            await self._say(connection, given["text"])
+
+        return Steered("done", "It is sent.", say)
+
+    def _lacking(self, given: Mapping[str, Any], events: Sequence[Event]) -> list[str]:
+        """What is amiss with the evidence that the task is done."""
+        if self._standing.plan is None:
+            return [_NO_PLAN]
+        numbers = result_numbers(events)
+        results = {numbers[event.id]: event for event in events if event.kind == "result"}
+        # Whatever became of it: one that was refused or cut off is no reason to go without.
+        called = [
+            one["name"] for event in events if event.kind == "llm" for one in event.payload["calls"]
+        ]
+        used_tools = any(name not in _STEERED for name in called)
+        shown: dict[int, list[str]] = {}
+        for one in given["evidence"]:
+            named = [str(name).strip().upper() for name in one["results"]]
+            shown.setdefault(int(one["criterion"]), []).extend(named)
+        problems = []
+        for number, criterion in enumerate(self._standing.criteria, 1):
+            named = shown.get(number, [])
+            if number not in shown:
+                problems.append(f"Criterion {number} ({criterion}) has no evidence.")
+            elif not named and used_tools:
+                problems.append(f"Criterion {number} ({criterion}) names no result.")
+            for name in named:
+                if name not in results:
+                    problems.append(f"There is no result {name[:20]}.")
+                elif not results[name].payload.get("worked"):
+                    problems.append(f"{name} does not show that anything went well.")
+        return problems
+
+    async def _finish(self, given: Mapping[str, Any]) -> Steered:
+        problems = self._lacking(given, await self._journal.read())
+        if not problems:
+            why = {int(one["criterion"]): one["why"] for one in given["evidence"]}
+            checked = [(one, why[n]) for n, one in enumerate(self._standing.criteria, 1)]
+
+            async def report(connection: psycopg.AsyncConnection) -> None:
+                await self._say(connection, messages.finished(given["report"], checked))
+
+            return Steered("done", "It is reported.", report, TaskStatus.DONE)
+        failed = self._standing.failed_checks + 1
+        said = f"It is not shown to be done. {' '.join(problems)}"
+
+        async def count(connection: psycopg.AsyncConnection) -> None:
+            await connection.execute(
+                "UPDATE tasks SET verify_failures = %s, updated_at = clock_timestamp()"
+                " WHERE id = %s",
+                (failed, self._lease.task),
+            )
+            self._standing = replace(self._standing, failed_checks=failed)
+
+        if failed < _MOST_FAILED_CHECKS:
+            return Steered("refused", f"{said} Put it right and call finish again.", count)
+
+        async def fail(connection: psycopg.AsyncConnection) -> None:
+            await count(connection)
+            await self._say(connection, messages.not_shown_to_be_done(given["report"], problems))
+
+        return Steered("refused", said, fail, TaskStatus.FAILED)
+
+    async def _give_up(self, given: Mapping[str, Any]) -> Steered:
+        async def report(connection: psycopg.AsyncConnection) -> None:
+            text = messages.failed(given["done"], given["why"], given["needed"])
+            await self._say(connection, text)
+
+        return Steered("done", "It is reported.", report, TaskStatus.FAILED)
+
+    async def _fail(self, why: str) -> None:
+        """End the task, as mindo itself cannot go on with it."""
+        plan = self._standing.plan
+        done = [one["text"] for one in plan["steps"] if one["state"] == "done"] if plan else []
+        async with self._lease.transaction() as connection:
+            await self._lease.record_in(connection, "failed", "mindo", {"text": why})
+            await self._say(connection, messages.failed(messages.so_far(done), why, None))
+            await self._lease.move_in(connection, TaskStatus.FAILED)
+
+    async def trouble(self, error: Exception) -> None:
+        """Something went wrong that nobody has thought of. The work is taken up again, but
+        not for ever."""
+        said = self._short(f"{type(error).__name__}: {error}")
+        _LOG.error("the work on task %s was broken off: %s", self._lease.task, said)
+        await self._look()
+        before = 0
+        for event in reversed(await self._journal.read()):
+            if event.kind != "trouble":
+                break
+            before += 1
+        if before + 1 >= _MOST_TROUBLE or isinstance(error, LlmRejected):
+            await self._fail(messages.mindo_is_in_trouble(said))
+            return
+        await self._lease.record("trouble", "mindo", {"text": said})
+        await self._lease.let_go()
+
+
+class Agent:
+    """Works on tasks. One for a whole worker."""
+
+    def __init__(
+        self,
+        store: Store,
+        registry: Registry,
+        redactor: Redactor,
+        llm: LlmClient,
+        workspaces: Workspaces | None = None,
+        *,
+        image: str = "mindo-sandbox",
+        pause: float = 1.0,
+        first_wait: float = 5.0,
+    ) -> None:
+        """The tools in STEERING have to be in the registry."""
+        self.store = store
+        self.registry = registry
+        self.redactor = redactor
+        self.llm = llm
+        self.workspaces = workspaces
+        self.image = image
+        self.pause = pause
+        self.first_wait = first_wait
+
+    async def work(self, lease: Lease) -> None:
+        """Take a task on, until it is over, waits for somebody, or is not ours any more."""
+        work = _Work(self, lease)
+        try:
+            async with lease.hold():
+                try:
+                    await work.go()
+                except LeaseLost:
+                    raise
+                except Exception as error:
+                    await work.trouble(error)
+        except LeaseLost as error:
+            _LOG.warning("%s", error)
+        except StoreError as error:
+            # Not even that could be noted: the database is away. Once it is there again the
+            # task is taken up from its journal.
+            _LOG.error("the work on task %s was broken off: %s", lease.task, error)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._let_go(lease))
+            raise
+        finally:
+            await asyncio.shield(self._close(work))
+
+    async def _let_go(self, lease: Lease) -> None:
+        try:
+            await lease.let_go()
+        except (LeaseLost, StoreError) as error:
+            _LOG.warning("task %s is not let go: %s", lease.task, error)
+
+    async def _close(self, work: _Work) -> None:
+        try:
+            await work.context.close()
+        except Exception as error:  # the next one to open it clears it away
+            _LOG.warning("a workspace is not closed: %s", error)

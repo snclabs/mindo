@@ -20,11 +20,18 @@ Run = Callable[[Mapping[str, Any], Any], Awaitable[Any]]
 Rule = Callable[[Mapping[str, Any], Any], ActionClass]
 
 
+class Unsuccessful(dict[str, Any]):
+    """What a tool gives back when it did not get done what it was called for, though it has
+    something to tell: a command that failed, an address that answered with an error. Only
+    the tool knows that for certain; nobody is to guess it from the words."""
+
+
 @dataclass(frozen=True)
 class Found:
-    """What became of a call that was cut off in the middle, as its target tells."""
+    """What became of a call that was cut off in the middle, as its target tells. One that
+    was ended has done some of its work at most, and does no more."""
 
-    status: Literal["done", "not_done", "unknown"]
+    status: Literal["done", "not_done", "ended", "unknown"]
     content: Any = None
 
 
@@ -78,3 +85,4 @@ class Outcome:
     fingerprint: str | None = None
     what: str | None = None
     reversible: Reversible | None = None
+    worked: bool = False  # whether the tool ran, and got done what it was called for

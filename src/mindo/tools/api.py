@@ -23,7 +23,7 @@ from mindo import __version__
 from mindo.config.model import Api, ApiAuth
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Tool
+from mindo.tools.base import Tool, Unsuccessful
 from mindo.tools.policy import registered_class
 
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
@@ -630,7 +630,10 @@ def api_tools(
         async def run(
             arguments: Mapping[str, Any], context: Any, endpoint: _Endpoint = endpoint
         ) -> Any:
-            return await caller.call(endpoint, arguments)
+            came = await caller.call(endpoint, arguments)
+            # The keys at the top are those given here, whatever the API has answered.
+            good = 200 <= came.get("status", 0) < 300
+            return came if good else Unsuccessful(came)
 
         spec = ToolSpec(f"api.{api.name}.{endpoint.key}", endpoint.description, endpoint.parameters)
         tools.append(Tool(spec, action_class, run, reversible, redactor=caller.own))

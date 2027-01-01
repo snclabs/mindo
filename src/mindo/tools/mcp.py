@@ -37,7 +37,7 @@ from mindo.config import Secret
 from mindo.config.model import ActionClass, McpServer
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Tool
+from mindo.tools.base import Tool, Unsuccessful
 from mindo.tools.policy import registered_class
 from mindo.tools.registry import Registry
 
@@ -338,7 +338,8 @@ def _read(result: Any) -> Any:
             said_twice = False
         said = data if said_twice or not said else {"text": said, "structured": data}
     if result.is_error:
-        return {"error": "tool", "detail": said or "the tool failed and did not say why."}
+        detail = said or "the tool failed and did not say why."
+        return Unsuccessful({"error": "tool", "detail": detail})
     return said
 
 
@@ -596,7 +597,7 @@ class _Link:
         client = self._client
         if client is None:
             detail = f"the MCP server {self.server.name} is not connected. mindo keeps trying."
-            return {"error": "unavailable", "detail": detail}
+            return Unsuccessful({"error": "unavailable", "detail": detail})
         # Said of every call that did not get the answer of the tool itself. The errors of
         # the library do not tell a server that refused a call from one that carried it
         # out and then answered something that cannot be read.
@@ -612,18 +613,20 @@ class _Link:
             return _read(result)
         except RequestTimeoutError, TimeoutError:
             self._doubt.set()
-            return {"error": "timeout", "detail": f"no answer within {seconds:g} seconds.{unsure}"}
+            detail = f"no answer within {seconds:g} seconds.{unsure}"
+            return Unsuccessful({"error": "timeout", "detail": detail})
         except _GONE as error:
             why = self._why(error, began)
             if self._client is client:  # and not one that was made since
                 self._client, self._ended = None, self._in_a_line(why)
                 self._doubt.set()
-            return {"error": "connection", "detail": f"{why}.{unsure}"}
+            return Unsuccessful({"error": "connection", "detail": f"{why}.{unsure}"})
         except Exception as error:
             # That may be this call or the whole server. A look at it will tell.
             self._doubt.set()
             kind = "connection" if self._was_refused(began) else "tool"
-            return {"error": kind, "detail": f"{self._why(error, began)}.{unsure}"}
+            detail = f"{self._why(error, began)}.{unsure}"
+            return Unsuccessful({"error": kind, "detail": detail})
         finally:
             self._calls -= 1
 

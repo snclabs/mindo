@@ -6,7 +6,7 @@ from typing import Any
 
 from mindo.llm.base import ToolSpec
 from mindo.sandbox import Workspace
-from mindo.tools.base import Found, Tool
+from mindo.tools.base import Found, Tool, Unsuccessful
 
 _MOST_SECONDS = 3600
 _PATH = {
@@ -35,8 +35,10 @@ def workspace_tools(workspace_of: Callable[[Any], Awaitable[Workspace]]) -> list
         workspace = await workspace_of(context)
         seconds = arguments.get("timeout_seconds", 600)
         ran = await workspace.run(arguments["command"], seconds=seconds)
+        if ran.ended is not None:
+            return Unsuccessful({"ended": ran.ended, "output": ran.output})
         said = {"exit_code": ran.exit, "output": ran.output}
-        return said if ran.ended is None else {"ended": ran.ended, "output": ran.output}
+        return said if ran.exit == 0 else Unsuccessful(said)
 
     async def read(arguments: Mapping[str, Any], context: Any) -> Any:
         content = await (await workspace_of(context)).read(arguments["path"])
@@ -56,7 +58,7 @@ def workspace_tools(workspace_of: Callable[[Any], Awaitable[Workspace]]) -> list
         # Nothing of it goes on once this has returned, and nothing of it has left the
         # workspace but to hosts that are open to every command.
         await (await workspace_of(context)).end_everything()
-        return Found("done", _STOPPED)
+        return Found("ended", _STOPPED)
 
     return [
         Tool(

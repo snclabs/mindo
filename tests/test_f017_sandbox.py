@@ -665,7 +665,7 @@ async def test_tools_work_in_the_workspace_and_say_what_is_wrong(world: World) -
     found = await registry.find(
         "workspace_run", {"command": "x"}, datetime.now(UTC), context="the task"
     )
-    assert found.status == "done"
+    assert found.status == "ended"
     assert "look at the files" in found.content
 
 

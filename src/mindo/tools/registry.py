@@ -7,7 +7,7 @@ from typing import Any
 
 from mindo.llm.base import ToolSpec
 from mindo.redact import Redactor
-from mindo.tools.base import Begin, Begun, Found, Outcome, Tool
+from mindo.tools.base import Begin, Begun, Found, Outcome, Tool, Unsuccessful
 from mindo.tools.policy import as_written, class_of, describe, fingerprint
 
 _FORBIDDEN = "This action is forbidden here. It is not done, with or without approval."
@@ -145,7 +145,7 @@ class Registry:
         except Exception:
             # The tool has done its work. Calling that a failure would have it done again.
             shown = _NOT_SHOWN
-        return Outcome("done", shown)
+        return Outcome("done", shown, worked=not isinstance(result, Unsuccessful))
 
     def _redactor_of(self, tool: Tool) -> Redactor:
         return self.redactor if tool.redactor is None else self._joined[tool.redactor]
@@ -165,7 +165,7 @@ class Registry:
             problem = self._failure(error, self._redactor_of(tool))
         if problem:  # raised here: the error of the tool may hold its secrets
             raise CannotLook(problem)
-        if not isinstance(found, Found) or found.status not in ("done", "not_done"):
+        if not isinstance(found, Found) or found.status not in ("done", "not_done", "ended"):
             return Found("unknown")
         try:
             return Found(found.status, self._shown(found.content, self._redactor_of(tool)))

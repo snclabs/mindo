@@ -238,6 +238,22 @@ class Store:
         (number,) = await found.fetchone() or (0,)
         return int(number)
 
+    async def plan_in(
+        self,
+        connection: psycopg.AsyncConnection,
+        task_id: int,
+        plan: Mapping[str, Any],
+        criteria: list[str] | None = None,
+    ) -> None:
+        """Note how a task is gone about, and, if given, what it is for it to be done."""
+        kept = await asyncio.to_thread(self._kept, plan)
+        of_done = None if criteria is None else await asyncio.to_thread(self._kept, criteria)
+        await connection.execute(
+            "UPDATE tasks SET plan = %s, done_criteria = coalesce(%s, done_criteria),"
+            " updated_at = clock_timestamp() WHERE id = %s",
+            (kept, of_done, task_id),
+        )
+
     async def begin_action_in(
         self, connection: psycopg.AsyncConnection, task_id: int, target: str, fingerprint: str
     ) -> int:
