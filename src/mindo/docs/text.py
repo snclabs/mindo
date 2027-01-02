@@ -198,7 +198,8 @@ def _one_table(document: Document) -> Table:
 def _runs(cell: str) -> bool:
     """Whether a program may take the words for something to be worked out."""
     seen = "".join(char for char in cell if unicodedata.category(char) != "Cf")
-    return unicodedata.normalize("NFKC", seen).lstrip().startswith(_RUNS)
+    said = unicodedata.normalize("NFKC", seen).strip()
+    return said.startswith(_RUNS) and said != "-"  # which stands for nothing in many a table
 
 
 def make_csv(document: Document) -> bytes:

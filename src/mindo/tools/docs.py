@@ -24,6 +24,7 @@ from mindo.tools.base import Found, Tool, Unsuccessful
 from mindo.words import is_answer_to_approval
 
 MOST_TRIES = 3
+_TEXT_KINDS = ("csv", "html", "md", "txt")
 _TEXT = {"type": "string"}
 _TABLE = {
     "type": "object",
@@ -148,6 +149,10 @@ def document_tools(redactor: Redactor, folder: Path) -> list[Tool]:
             made = await asyncio.to_thread(make, kind, document)
         except Broken as error:
             return Unsuccessful({"error": f"the description does not fit: {error}"})
+        # Some files join lines, and with them what was written in two.
+        as_text = made.content.decode("utf-8", "replace")
+        if kind in _TEXT_KINDS and redactor.text(as_text) != as_text:
+            return Unsuccessful({"error": "secrets stand in the file: take them out"})
         if made.amiss:
             return await not_passed(context, kind, name, made.amiss)
         path = folder / f"task-{context.task}" / uuid.uuid4().hex / name

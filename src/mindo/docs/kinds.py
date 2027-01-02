@@ -25,11 +25,18 @@ MAKERS: dict[str, Maker] = {
 }
 _ALSO = {
     "markdown": "md",
+    "마크다운": "md",
     "text": "txt",
+    "plain text": "txt",
+    "텍스트": "txt",
     "htm": "html",
     "powerpoint": "pptx",
+    "파워포인트": "pptx",
     "excel": "xlsx",
+    "엑셀": "xlsx",
     "word": "docx",
+    "워드": "docx",
+    "한글": "hwp",
 }
 # What does best in place of a kind that cannot be made.
 _INSTEAD = {
@@ -51,7 +58,7 @@ _INSTEAD = {
 
 def kind_of(wanted: str) -> str:
     """The kind that is meant, however it is written; it may be one that cannot be made."""
-    name = wanted.strip().lower().lstrip(".").strip()
+    name = wanted.strip().lower().lstrip(".").removesuffix("파일").removesuffix("file").strip()
     return _ALSO.get(name, name)
 
 

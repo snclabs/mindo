@@ -290,7 +290,17 @@ def test_ac_010_8_any_name_at_all_becomes_one_file() -> None:
 @pytest.mark.ac("AC-010-7")
 @pytest.mark.parametrize(
     "wanted,kind",
-    [("PDF", "pdf"), (".md", "md"), (" Markdown ", "md"), ("Word", "docx"), ("HWP", "hwp")],
+    [
+        ("PDF", "pdf"),
+        (".md", "md"),
+        (" Markdown ", "md"),
+        ("Word", "docx"),
+        ("HWP", "hwp"),
+        ("엑셀 파일", "xlsx"),
+        ("한글", "hwp"),
+        ("md파일", "md"),
+        ("Plain Text", "txt"),
+    ],
 )
 def test_ac_010_7_kind_is_known_however_it_is_written(wanted: str, kind: str) -> None:
     assert kind_of(wanted) == kind
@@ -708,3 +718,30 @@ async def test_ac_010_5_secret_that_is_spread_over_texts_is_found(world: Writing
 def test_ac_010_5_csv_with_uneven_rows_is_no_table() -> None:
     with pytest.raises(ValueError, match="same length"):
         MAKERS["csv"].open(b"a,b\r\n1\r\n")
+
+
+@pytest.mark.ac("AC-010-5")
+def test_ac_010_5_marks_that_strike_out_are_seen_by_the_check() -> None:
+    assert "~~" not in MAKERS["md"].open("~~가~~ 나".encode()).text
+
+
+@pytest.mark.ac("AC-010-8")
+def test_ac_010_8_dash_alone_is_nothing_to_work_out() -> None:
+    content = make("csv", read({"sections": [{"table": {"columns": ["a"], "rows": [["-"]]}}]}))
+    assert content.content.decode("utf-8-sig").splitlines() == ["a", "-"]
+
+
+@pytest.mark.docker
+@pytest.mark.ac("AC-010-5")
+async def test_ac_010_5_secret_that_the_file_puts_together_is_found(world: Writing) -> None:
+    await world.asked()
+    tool, _ = document_tools(Redactor(["red fox blue ox"]), world.folder)
+
+    class Context:
+        task = 1
+        transaction = world.store.transaction
+
+    table = {"columns": ["a"], "rows": [["red fox\nblue ox"]]}
+    given = {"kind": "txt", "name": "a", "sections": [{"table": table}]}
+    assert "secrets" in (await tool.run(given, Context()))["error"]
+    assert world.files() == []
