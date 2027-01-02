@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from mindo.docs import pdf, text
+from mindo.docs import pdf, pptx, text
 from mindo.docs.check import Seen
 from mindo.docs.spec import Document
 
@@ -14,11 +14,13 @@ class Maker:
 
     make: Callable[[Document], bytes]
     open: Callable[[bytes], Seen]
+    notes: bool = False  # whether it has a place for the notes of whoever presents it
 
 
 # By the ending of the file, in the order in which they are named to people.
 MAKERS: dict[str, Maker] = {
     "pdf": Maker(pdf.make_pdf, pdf.open_pdf),
+    "pptx": Maker(pptx.make_pptx, pptx.open_pptx, notes=True),
     "md": Maker(text.make_md, text.open_md),
     "csv": Maker(text.make_csv, text.open_csv),
     "txt": Maker(text.make_txt, text.open_txt),

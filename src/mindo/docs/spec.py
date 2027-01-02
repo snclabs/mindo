@@ -108,6 +108,7 @@ class Section(_Part):
     paragraphs: list[Words] = Field(default_factory=list, max_length=500)
     bullets: list[Words] = Field(default_factory=list, max_length=500)
     table: Table | None = None
+    notes: Words = ""  # for whoever presents it; only slides have them
 
     def places(self) -> Iterator[tuple[str, str]]:
         yield "the heading", self.heading
@@ -117,6 +118,7 @@ class Section(_Part):
             yield f"bullet {number}", one
         if self.table is not None:
             yield from self.table.places()
+        yield "the notes", self.notes
 
 
 class Document(_Part):

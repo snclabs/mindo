@@ -21,6 +21,8 @@ class Made:
 def make(kind: str, document: Document) -> Made:
     """Raises Broken when the document cannot be one of that kind."""
     maker = MAKERS[kind]
+    if not maker.notes and any(one.notes for one in document.sections):
+        raise Broken(f"a {kind} file has no notes: leave them out, or make them a paragraph")
     try:
         content = maker.make(document)
     except Broken:

@@ -48,6 +48,7 @@ _SECTION = {
         "paragraphs": {"type": "array", "items": _TEXT},
         "bullets": {"type": "array", "items": _TEXT},
         "table": _TABLE,
+        "notes": {"type": "string", "description": "For pptx alone: notes of the presenter."},
     },
     "additionalProperties": False,
 }
@@ -287,7 +288,9 @@ def document_tools(redactor: Redactor, folder: Path) -> list[Tool]:
                 " all the same: the requester is told what can be made instead. Describe what"
                 " is in it, in plain words without any marks; a section shows its paragraphs,"
                 " then its bullets, then its table. A csv file is one section with a table and"
-                " nothing else. The file is checked; send it with send_file.",
+                " nothing else. In a pptx file the title is the first slide, and every section"
+                " is a slide: keep to a few short bullets. The file is checked; send it with"
+                " send_file.",
                 _schema(
                     ["kind", "name", "sections"],
                     kind={"type": "string", "minLength": 1, "maxLength": 30},
