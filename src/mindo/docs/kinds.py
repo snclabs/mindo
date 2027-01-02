@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from mindo.docs import pdf, pptx, text, xlsx
+from mindo.docs import docx, pdf, pptx, text, xlsx
 from mindo.docs.check import Seen
 from mindo.docs.spec import Document
 
@@ -21,6 +21,7 @@ class Maker:
 # By the ending of the file, in the order in which they are named to people.
 MAKERS: dict[str, Maker] = {
     "pdf": Maker(pdf.make_pdf, pdf.open_pdf),
+    "docx": Maker(docx.make_docx, docx.open_docx),
     "pptx": Maker(pptx.make_pptx, pptx.open_pptx, notes=True),
     "xlsx": Maker(xlsx.make_xlsx, xlsx.open_xlsx, sheets=True),
     "md": Maker(text.make_md, text.open_md),

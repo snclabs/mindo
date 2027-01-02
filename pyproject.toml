@@ -17,6 +17,7 @@ dependencies = [
     "psycopg[binary,pool]>=3.3",
     "pydantic>=2.14",
     "pypdf>=7.4",
+    "python-docx>=1.2.0",
     "python-pptx>=1.0.2",
     "pyyaml>=6",
     "referencing>=0.37",
@@ -68,5 +69,5 @@ plugins = ["pydantic.mypy"]
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["reportlab.*", "pptx.*", "lxml.*", "openpyxl.*"]
+module = ["reportlab.*", "pptx.*", "docx.*", "lxml.*", "openpyxl.*"]
 ignore_missing_imports = true
