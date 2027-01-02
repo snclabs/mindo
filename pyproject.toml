@@ -13,6 +13,7 @@ dependencies = [
     "jsonschema>=4.23",
     "markdown-it-py>=4",
     "mcp>=2.4",
+    "openpyxl>=3.1.5",
     "psycopg[binary,pool]>=3.3",
     "pydantic>=2.14",
     "pypdf>=7.4",
@@ -67,5 +68,5 @@ plugins = ["pydantic.mypy"]
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["reportlab.*", "pptx.*", "lxml.*"]
+module = ["reportlab.*", "pptx.*", "lxml.*", "openpyxl.*"]
 ignore_missing_imports = true

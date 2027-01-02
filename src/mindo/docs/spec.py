@@ -1,8 +1,10 @@
 """What a document consists of, whatever kind of file it becomes."""
 
+import re
 import unicodedata
 from collections.abc import Iterator, Mapping
-from typing import Annotated, Any
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -58,13 +60,37 @@ def _one_line(text: str) -> str:
 
 Words = Annotated[StrictStr, Field(max_length=20_000), AfterValidator(_words)]
 Line = Annotated[StrictStr, Field(max_length=500), AfterValidator(_one_line)]
+
+
+class _Part(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+_IN_QUOTES = re.compile("""("[^"]*"|'[^']*')""")
+
+
+class Formula(_Part):
+    """What is worked out from other cells, where a file can do that."""
+
+    formula: Annotated[StrictStr, Field(min_length=1, max_length=1_000), AfterValidator(_clean)]
+
+    @model_validator(mode="after")
+    def _plain(self) -> Formula:
+        # Names of functions and cells are written large; words in quotes are left alone.
+        parts = re.split(_IN_QUOTES, self.formula.replace(chr(10), " ").strip().lstrip("= "))
+        self.formula = "".join(one if one[:1] in ("'", '"') else one.upper() for one in parts)
+        return self
+
+
 Cell = (
     Annotated[StrictStr, Field(max_length=30_000), AfterValidator(_clean)]
     | StrictBool
     | StrictInt
     | StrictFloat
+    | Formula
     | None
 )
+Format = Literal["general", "integer", "decimal", "percent", "won", "date"]
 
 
 def shown(cell: Any) -> str:
@@ -73,16 +99,19 @@ def shown(cell: Any) -> str:
         return ""
     if isinstance(cell, bool):
         return "TRUE" if cell else "FALSE"
+    if isinstance(cell, Formula):
+        return f"={cell.formula}"
+    if isinstance(cell, float):
+        # What comes after fifteen figures is an error of reckoning.
+        said = f"{cell:.15g}"
+        return f"{Decimal(said):f}" if 1e15 <= abs(cell) < 1e21 else said
     return str(cell)
-
-
-class _Part(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class Table(_Part):
     columns: list[Line] = Field(min_length=1, max_length=_MOST_COLUMNS)
     rows: list[list[Cell]] = Field(max_length=_MOST_ROWS)
+    formats: list[Format] | None = None  # of each column; only sheets have them
 
     @model_validator(mode="after")
     def _fits(self) -> Table:
@@ -91,6 +120,8 @@ class Table(_Part):
                 raise ValueError(
                     f"row {number} has {len(row)} cells, and there are {len(self.columns)} columns"
                 )
+        if self.formats is not None and len(self.formats) != len(self.columns):
+            raise ValueError(f"formats has to have one for each of {len(self.columns)} columns")
         if len(self.rows) * len(self.columns) > _MOST_CELLS:
             raise ValueError(f"the table has more than {_MOST_CELLS} cells")
         return self

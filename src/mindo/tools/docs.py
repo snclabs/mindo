@@ -34,8 +34,24 @@ _TABLE = {
             "type": "array",
             "items": {
                 "type": "array",
-                "items": {"type": ["string", "number", "boolean", "null"]},
+                "items": {
+                    "anyOf": [
+                        {"type": ["string", "number", "boolean", "null"]},
+                        {
+                            "type": "object",
+                            "properties": {"formula": _TEXT},
+                            "required": ["formula"],
+                            "additionalProperties": False,
+                        },
+                    ]
+                },
             },
+        },
+        "formats": {
+            "type": "array",
+            "items": {"enum": ["general", "integer", "decimal", "percent", "won", "date"]},
+            "description": "For xlsx alone: how the numbers of each column are shown. With percent"
+            " 0.125 is 12.5%; a date is given as 2027-01-02.",
         },
     },
     "required": ["columns", "rows"],
@@ -289,7 +305,10 @@ def document_tools(redactor: Redactor, folder: Path) -> list[Tool]:
                 " is in it, in plain words without any marks; a section shows its paragraphs,"
                 " then its bullets, then its table. A csv file is one section with a table and"
                 " nothing else. In a pptx file the title is the first slide, and every section"
-                " is a slide: keep to a few short bullets. The file is checked; send it with"
+                " is a slide: keep to a few short bullets. In an xlsx file every section is a"
+                " sheet, its heading the name, and its table begins in A1: the columns are row 1."
+                ' There a cell may be {"formula": "SUM(B2:B8)"}.'
+                " The file is checked; send it with"
                 " send_file.",
                 _schema(
                     ["kind", "name", "sections"],
