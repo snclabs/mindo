@@ -17,8 +17,9 @@ from test_f013_triage import CONFIG, HIDING, WORK
 from test_f018_loop import ANYTHING, PLAN, Work, finish
 
 from mindo import approvals
-from mindo.agent import Agent, _Work
+from mindo.agent import Agent
 from mindo.egress import Egress, plain_host
+from mindo.intake import Intake
 from mindo.llm import ToolSpec
 from mindo.messengers import Refused, outbox
 from mindo.messengers.sender import Sender
@@ -313,14 +314,26 @@ async def test_ac_012_3_what_was_denied_is_not_done(world: Approving) -> None:
     assert any(status == "refused" and "said no" in told for status, told in await world.results())
 
 
+def has_rules(world: Approving) -> list[Any]:
+    """A tool whose class is the last one in the list."""
+    now: list[Any] = ["approval"]
+
+    async def charge(arguments: Mapping[str, Any], context: Any) -> Any:
+        world.done.append(arguments["n"])
+
+    spec = ToolSpec("charge", "", ANYTHING)
+    world.registry.add(Tool(spec, "approval", charge, rule=lambda *_: now[-1]))
+    return now
+
+
 @pytest.mark.ac("AC-012-3")
 async def test_ac_012_3_what_was_denied_is_not_done_when_the_rules_have_changed(
     world: Approving,
 ) -> None:
-    thread = await world.waits()
+    now = has_rules(world)
+    thread = await world.waits(("charge", {"n": 3}))
     await world.says(thread, "거절")
-    pay = world.registry._tools["pay"]
-    world.registry._tools["pay"] = Tool(pay.spec, "write", pay.run)
+    now.append("write")
     await world.goes_on()
     assert world.done == []
 
@@ -435,10 +448,10 @@ async def test_ac_012_4_what_is_not_as_it_was_approved_is_not_run(world: Approvi
 
 @pytest.mark.ac("AC-012-4")
 async def test_ac_012_4_forbidden_stays_forbidden_once_approved(world: Approving) -> None:
-    thread = await world.waits()
+    now = has_rules(world)
+    thread = await world.waits(("charge", {"n": 3}))
     await world.says(thread, "승인")
-    pay = world.registry._tools["pay"]
-    world.registry._tools["pay"] = Tool(pay.spec, "forbidden", pay.run)
+    now.append("forbidden")
     await world.goes_on()
     assert world.done == []
 
@@ -971,13 +984,13 @@ async def test_ac_012_1_what_is_written_as_it_asks_is_seen_first(
     world: Approving, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     thread = await world.asked()
-    real = _Work._reasons
+    real = approvals.was_refused
 
-    async def reasons(work: Any, reply: int) -> str:
+    async def was_refused(*given: Any) -> bool:
         await world.says(thread, "4개로 해 줘", "U1")
-        return await real(work, reply)
+        return await real(*given)
 
-    monkeypatch.setattr(_Work, "_reasons", reasons)
+    monkeypatch.setattr(approvals, "was_refused", was_refused)
     world.calls(("plan", PLAN), ("pay", {"n": 3}))
     world.calls(GIVE_UP)
     await world.work()
@@ -1409,3 +1422,51 @@ async def test_ac_012_6_request_is_there_when_its_last_piece_is(
     thread = await world.waits()
     await world.says(thread, "승인", sent_at=now - timedelta(minutes=5))
     assert await world.approvals() == [(1, "pending", None)]
+
+
+@pytest.mark.ac("AC-012-6")
+async def test_ac_012_6_answer_to_a_question_approves_nothing_elsewhere(world: Approving) -> None:
+    await world.meets("U3", "D3")
+    await world.waits()
+    below = await world.asked("정리해 줘", direct=True, conversation="D3", sender="U3")
+    world.calls(("ask", {"question": "1안과 2안 중 무엇을 승인할까요?"}))
+    await world.work()
+    await world.says(below, "승인 1", "U3", conversation="D3", direct=True)
+    assert await world.approvals() == [(1, "pending", None)]
+    assert await world.status() == "queued"
+    await world.says(None, "승인 1", "U3", conversation="D3", direct=True)
+    assert await world.approvals() == [(1, "approved", "both")]
+
+
+@pytest.mark.ac("AC-012-6")
+@pytest.mark.parametrize("sender", ["U1", "U2"])
+async def test_ac_012_6_task_at_its_limit_says_what_it_wants_to_hear(
+    world: Approving, sender: str
+) -> None:
+    thread = await world.waits()
+    await world.says(thread, "승인")
+    world.agent.limits = world.agent.limits.model_copy(update={"task_steps": 1})
+    await world.work()
+    assert await world.status() == "at_limit"
+    await world.says(thread, "승인", sender)
+    assert "'계속' 또는 '그만'" in await world.last()
+
+
+@pytest.mark.ac("AC-012-1")
+@pytest.mark.parametrize("found", [True, False])
+async def test_ac_012_1_nobody_is_asked_who_was_an_approver(world: Approving, found: bool) -> None:
+    """a1 is known by another ID now."""
+    await world.meets("U2", "D2")
+    people = [
+        one.model_copy(update={"ids": {"work": "U7"}}) if one.name == "a1" else one
+        for one in CONFIG.people
+    ]
+    world.intake = Intake(world.store, HIDING, CONFIG.model_copy(update={"people": people}))
+    if found:
+        await world.meets("U7", "D7")
+    else:
+        assert world.adapter is not None
+        await world.intake.catch_up("work", world.adapter)
+    await world.waits()
+    alone = [where for where, *_ in world.played.sent if where != "C1"]
+    assert alone == (["D7"] if found else [])

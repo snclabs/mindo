@@ -260,20 +260,19 @@ async def _meant(
     thread: str,
     sent_at: datetime,
     number: int | None,
-    may_approve: bool,
 ) -> _Meant | None:
     """Which approval is meant by an answer that was written here; None when it is no answer
     to any.
 
-    Where mindo has asked something in this thread, a word that settles no approval is an
-    answer to that."""
+    Where mindo has asked something else in this thread, it is that which is answered."""
     found = await connection.execute(
         "SELECT id, status FROM tasks WHERE conversation_id = %s AND thread_ref = %s"
         " AND status = ANY(%s) ORDER BY id DESC LIMIT 1",
         (conversation, thread, [str(one) for one in UNFINISHED]),
     )
     now = await found.fetchone()
-    asked = now is not None and now[1] == TaskStatus.WAITING_ANSWER
+    if now is not None and now[1] in (TaskStatus.WAITING_ANSWER, TaskStatus.AT_LIMIT):
+        return None
     found = await connection.execute(
         "SELECT kind, messenger FROM conversations WHERE id = %s", (conversation,)
     )
@@ -299,8 +298,6 @@ async def _meant(
             (messenger, sent_at, number),
         )
         row = await found.fetchone()
-        if asked and not (alone and may_approve and row and row[1] == "pending"):
-            return None
         if row is None:
             return _Meant(say=messages.no_such_approval(number)) if alone or waiting else None
         if not alone and number not in {one[1] for one in here}:
@@ -316,8 +313,6 @@ async def _meant(
         if len(here) == 1:
             return _Meant(int(here[0][0]))
         return _Meant(say=messages.approve_by_number([int(row[1]) for row in waiting if row[4]]))
-    if asked:
-        return None
     # What is worked on here now may be another task than that which was approved.
     if here and (now is None or now[0] == here[-1][3]):
         return _Meant(int(here[-1][0]))  # said once more
@@ -353,7 +348,7 @@ async def is_about_one(
     answer = approval_answer(body)
     if answer is None:
         return False
-    meant = await _meant(connection, conversation, thread, sent_at, answer[1], False)
+    meant = await _meant(connection, conversation, thread, sent_at, answer[1])
     return meant is not None
 
 
@@ -377,7 +372,7 @@ async def answer_in(
             connection, conversation, thread, may_approve, sent_at, body
         )
     approve, number = answer
-    meant = await _meant(connection, conversation, thread, sent_at, number, may_approve)
+    meant = await _meant(connection, conversation, thread, sent_at, number)
     if meant is None:
         return None
     if not may_approve:

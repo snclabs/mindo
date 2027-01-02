@@ -130,6 +130,13 @@ class Intake:
             except (Refused, NotDone, Busy) as error:
                 _LOG.warning("approver %s cannot be asked alone: %s", person.name, error)
         async with self._store.transaction() as connection:
+            # Somebody may be known by another ID now: what is for them is not for whoever
+            # has the old one.
+            await connection.execute(
+                "UPDATE conversations SET person = NULL WHERE messenger = %s AND kind = 'dm'"
+                " AND NOT external_id = ANY(%s)",
+                (messenger, list(direct.values())),
+            )
             for user, conversation in direct.items():
                 number, _ = await self._conversation(connection, messenger, conversation, "dm")
                 one = self._config.person_at(messenger, user)
