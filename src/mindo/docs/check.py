@@ -24,7 +24,9 @@ class Seen:
 class Problem:
     """One thing that is wrong with a file."""
 
-    kind: Literal["not_made", "not_opened", "no_page", "lost", "missing", "more_missing", "font"]
+    kind: Literal[
+        "not_made", "not_opened", "no_page", "lost", "box", "missing", "more_missing", "font"
+    ]
     what: str = ""
 
     def __str__(self) -> str:
@@ -33,15 +35,28 @@ class Problem:
             "not_opened": f"it cannot be opened again: {self.what}",
             "no_page": "it has no page",
             "lost": "characters were lost in it (U+FFFD)",
+            "box": "characters are shown as boxes in it",
             "missing": f"this is missing in it: {self.what}",
             "more_missing": f"and {self.what} more texts are missing",
             "font": f"the font {self.what} is not in the file",
         }[self.kind]
 
 
+def visible(text: str) -> str:
+    """Text without the signs that show nothing by themselves."""
+    if text.isascii():
+        return text
+    return "".join(
+        char
+        for char in text
+        if unicodedata.category(char) != "Cf" and not "\ufe00" <= char <= "\ufe0f"
+    )
+
+
 def plain(text: str) -> str:
-    """Text without what a file may do to it: where lines are broken, and how wide a gap is."""
-    return "".join(unicodedata.normalize("NFC", text).split())
+    """Text without what a file may do to it: where lines are broken, how wide a gap is, and
+    signs that show nothing."""
+    return "".join(unicodedata.normalize("NFC", visible(text)).split())
 
 
 def _missing(there: str, wanted: list[str]) -> list[str]:
@@ -69,6 +84,8 @@ def amiss(seen: Seen, wanted: Iterable[str]) -> list[Problem]:
         problems.append(Problem("no_page"))
     if chr(0xFFFD) in seen.text:
         problems.append(Problem("lost"))
+    if chr(0) in seen.text:  # what a sign is read as that the font does not have
+        problems.append(Problem("box"))
     said = [(plain(one), " ".join(one.split())) for one in wanted]
     words = dict(said)
     missing = _missing(plain(seen.text), [one for one, _ in said if one])

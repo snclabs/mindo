@@ -15,8 +15,10 @@ dependencies = [
     "mcp>=2.4",
     "psycopg[binary,pool]>=3.3",
     "pydantic>=2.14",
+    "pypdf>=7.4",
     "pyyaml>=6",
     "referencing>=0.37",
+    "reportlab>=5.2",
     "websockets>=15",
 ]
 
@@ -62,3 +64,7 @@ python_version = "3.14"
 strict = true
 plugins = ["pydantic.mypy"]
 files = ["src"]
+
+[[tool.mypy.overrides]]
+module = "reportlab.*"
+ignore_missing_imports = true
