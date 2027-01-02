@@ -103,7 +103,9 @@ def shown(cell: Any) -> str:
         return f"={cell.formula}"
     if isinstance(cell, float):
         # What comes after fifteen figures is an error of reckoning.
-        said = f"{cell:.15g}"
+        said = f"{cell + 0.0:.15g}"  # and nothing is less than nothing
+        if abs(cell) < 1e15 and float(said) != cell == round(cell, 2):
+            return repr(cell)  # unless it is an amount of money
         return f"{Decimal(said):f}" if 1e15 <= abs(cell) < 1e21 else said
     return str(cell)
 

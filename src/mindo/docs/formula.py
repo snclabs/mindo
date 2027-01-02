@@ -27,7 +27,7 @@ _MOST_LOOKED_AT = 10_000_000  # cells, by all formulas of a file together
 _DEEPEST = 40
 _TOKEN = re.compile(
     r"""\s*(?:
-    (?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:E[+-]?[0-9]{1,3})?(?![0-9A-Z_.]))
+    (?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:E[+-]?[0-9]{1,3})?(?![0-9A-Z_.가-힣]))
     |(?P<words>"(?:[^"]|"")*")
     |(?P<cells>(?:(?:'(?:[^']|'')+'|[가-힣A-Z]*[가-힣][가-힣A-Z]*)!)?
         \$?[A-Z]{1,3}\$?[1-9][0-9]{0,6}(?::\$?[A-Z]{1,3}\$?[1-9][0-9]{0,6})?(?![0-9A-Z_.(!:]))
@@ -40,7 +40,14 @@ _TOKEN = re.compile(
 _NUMBER = re.compile(
     "[-+]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]{1,3})?%?"
 )
-_DAY = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_DAY = re.compile("([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})")
+
+
+_WHY = (  # what people write that is none, and what to write
+    ("[^!'(,]*!", ", the name of a sheet stands in quotes ('...'!A2)"),
+    ("[$]?[A-Z]+:[$]?[A-Z]+", ", whole columns are not to be had: name the cells (B2:B9)"),
+    ("[A-Z]+ +[(]", ", a bracket stands right behind its function"),
+)
 
 
 class NoFormula(ValueError):
@@ -132,10 +139,9 @@ class _Reader:
         while begin < len(text):
             found = _TOKEN.match(text, begin)
             if found is None:
-                raise NoFormula(
-                    f"this cannot be read, where a sheet is named it stands in quotes"
-                    f" ('...'!A2): {text[begin:][:30].strip()}"
-                )
+                rest = text[begin:].strip()
+                why = next((why for like, why in _WHY if re.match(like, rest)), "")
+                raise NoFormula(f"this cannot be read{why}: {rest[:30]}")
             kind = str(found.lastgroup)
             self._tokens.append((kind, found[kind]))
             begin = found.end()
@@ -305,9 +311,9 @@ def _as_number(words: str) -> float | None:
     if _NUMBER.fullmatch(words):
         number = float(words.rstrip("%").replace(",", ""))
         return number / 100 if words.endswith("%") else number
-    if _DAY.fullmatch(words):
+    if found := _DAY.fullmatch(words):
         try:
-            day = date.fromisoformat(words)
+            day = date(int(found[1]), int(found[2]), int(found[3]))
         except ValueError:
             return None
         return days(day) if day.year >= 1900 else None
@@ -334,7 +340,7 @@ def as_words(one: Value) -> str:
         return ""
     if isinstance(one, bool):
         return "TRUE" if one else "FALSE"
-    return one if isinstance(one, str) else f"{one:.15g}".upper()
+    return one if isinstance(one, str) else f"{one + 0.0:.15g}".upper()
 
 
 def _truth(one: Value) -> bool:
@@ -421,7 +427,7 @@ def _like(wanted: str) -> Callable[[str], bool]:
 
 def _meets(wanted: Value) -> Callable[[Value], bool]:
     """The test that COUNTIF and its like make of what they are told: ">3", "가*", 5."""
-    sign = "="
+    sign, found = "=", None
     if isinstance(wanted, str):
         found = re.match("<>|<=|>=|=|<|>", wanted)
         if found:
@@ -435,9 +441,10 @@ def _meets(wanted: Value) -> Callable[[Value], bool]:
     compare, equal = _COMPARED[sign], sign in ("=", "<>")
     if isinstance(wanted, str) and equal:
         said, like = wanted, _like(wanted)
+        # Told nothing at all it is every cell that shows nothing; "=" is those that are empty.
+        empty = (None,) if found else (None, "")
         return lambda one: (
-            (one in (None, "") if said == "" else isinstance(one, str) and like(one))
-            == (sign == "=")
+            (one in empty if said == "" else isinstance(one, str) and like(one)) == (sign == "=")
         )
 
     def test(one: Value) -> bool:
@@ -496,9 +503,7 @@ class Sheets:
         """Take a formula on. Raises NoFormula."""
         whole = _Reader(text, at[0], self._names).read()
         for _, left, top, right, bottom in _blocks(whole):
-            self._looked_at += (right - left + 1) * (bottom - top + 1)
-        if self._looked_at > _MOST_LOOKED_AT:
-            raise NoFormula("the formulas up to here look at too many cells: write results")
+            self._look_at((right - left + 1) * (bottom - top + 1))
         for sheet, _, _, right, bottom in _blocks(whole):
             rows = self._rows[sheet]
             if bottom > len(rows) or right > len(rows[0]):
@@ -508,6 +513,11 @@ class Sheets:
                     f" at {last}"
                 )
         self._read[at] = whole
+
+    def _look_at(self, cells: int) -> None:
+        self._looked_at += cells
+        if self._looked_at > _MOST_LOOKED_AT:
+            raise NoFormula("the formulas up to here look at too many cells: write results")
 
     def work_out(self) -> dict[Cell, Value]:
         """What every formula comes to. Raises NoFormula, which begins with the cell."""
@@ -581,7 +591,7 @@ class Sheets:
             return _join(part.sign, self._value(part.left), self._value(part.right))
         if isinstance(part, _Before):
             value = self._value(part.what)
-            return -_number(value) if part.sign == "-" else value
+            return 0.0 - _number(value) if part.sign == "-" else value
         if isinstance(part, _Percent):
             return _number(self._value(part.what)) / 100
         try:
@@ -642,7 +652,11 @@ class Sheets:
             values = self._all(cells.block)
             if _size(cells) != _size(like):
                 raise NoFormula("its blocks of cells are of different sizes")
-            test = _meets(self._value(wanted))
+            what = self._value(wanted)
+            if isinstance(what, str) and "*" in what:
+                # Words are gone through sign by sign for that: twenty are about one cell.
+                self._look_at(sum(len(one) for one in values if isinstance(one, str)) // 20)
+            test = _meets(what)
             places = [place for place in places if test(_known(values[place]))]
         return places
 
@@ -717,9 +731,16 @@ class Sheets:
             return self._look_up(name, given)
         return _SIMPLE[name](*(self._value(one) for one in given))
 
+    def _found_in(self, cells: _Cells) -> tuple[tuple[int, int], list[Value]]:
+        """The columns, rows and values of a block where they are looked up, and not reckoned
+        with: a number that stands there as words is words."""
+        wide, high = _size(cells)
+        there = self._all(cells.block)
+        return (wide + 1, high + 1), [o.shown if isinstance(o, Unusable) else o for o in there]
+
     def _look_up(self, name: str, given: tuple[Any, ...]) -> Value:
         if name == "INDEX":
-            (wide, high), values = self._each(given[0])
+            (wide, high), values = self._found_in(given[0])
             numbers = [int(_number(self._value(one))) for one in given[1:]]
             if len(numbers) == 1:
                 if 1 not in (wide, high):
@@ -730,7 +751,7 @@ class Sheets:
                 raise _Error("#REF!")
             return values[(row - 1) * wide + column - 1]
         wanted = self._value(given[0])
-        (wide, high), values = self._each(given[1])
+        (wide, high), values = self._found_in(given[1])
         if name == "MATCH" and 1 not in (wide, high):
             raise _Error("#N/A")
         last = given[2:] if name == "MATCH" else given[3:]
@@ -775,7 +796,9 @@ class Unusable:
 
 def _known(one: Any) -> Value:
     if isinstance(one, Unusable):
-        raise NoFormula(f"{one.shown} has too many figures for Excel to work with")
+        raise NoFormula(
+            f"{one.shown} has too many figures for Excel to work with: leave its cell out"
+        )
     value: Value = one
     return value
 
@@ -855,7 +878,7 @@ _SIMPLE: dict[str, Callable[..., Value]] = {
     "INT": lambda one: float(math.floor(_number(one))),
     "SQRT": _root,
     "NOT": lambda one: not _truth(one),
-    "LEN": lambda one: float(len(as_words(one))),
+    "LEN": lambda one: float(len(as_words(one).encode("utf-16-le")) // 2),
     "TRIM": lambda one: re.sub(" +", " ", as_words(one)).strip(" "),
     "UPPER": lambda one: as_words(one).upper(),
     "LOWER": lambda one: as_words(one).lower(),

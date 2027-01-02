@@ -4,7 +4,7 @@ writes a formula knows where everything is, and its words stand below."""
 import io
 import re
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import date, datetime
 from typing import Any
 
@@ -33,6 +33,7 @@ _LONGEST_NAME = 31
 _LONGEST_WORDS = 32_767
 _MOST_FORMULAS = 5_000
 _MOST_EXACT = 15  # figures of a number; Excel makes zeros of those after them
+_MOST_FIGURES = 21  # with the zeros; what is longer is 1E+21 everywhere
 _FIRST_DAY = date(1900, 3, 1)  # before that Excel counts a day that never was
 _MOST_PLAIN = 1e11  # from there on Excel shows 1.2E+11, unless it is told otherwise
 _NARROWEST, _WIDEST = 8.0, 60.0  # of a column, in figures
@@ -41,6 +42,7 @@ _MOST_WORDS = (_WIDEST - 2) / _SLACK
 _ROOM_FOR_WORDS = 80.0
 _USUAL = 8.43  # the width of a column of which nothing is said
 _LINE_HIGH = 16.5  # points
+_HIGHEST = 400.0  # a row; Excel has none beyond 409
 _LINE = chr(10)
 _THIN = Side(style="thin", color="AAB2BD")
 _GRID = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
@@ -98,9 +100,11 @@ def _held(one: Any, kind: str, at: Cell) -> Any:
         return one
     if kind == "date":
         raise Broken(f"{named(at)}: in a column of dates a day is given as 2027-01-02")
-    if isinstance(one, int) and len(str(abs(one)).rstrip("0")) > _MOST_EXACT:
-        return Unusable(str(one))
-    return float(f"{one:.15g}") if isinstance(one, float) else one
+    if isinstance(one, int):
+        figures = str(abs(one))
+        too_long = len(figures.rstrip("0")) > _MOST_EXACT or len(figures) > _MOST_FIGURES
+        return Unusable(str(one)) if too_long else one
+    return float(shown(one))
 
 
 def _for_formulas(held: Any) -> Any:
@@ -135,13 +139,13 @@ def _worked_out(tables: Mapping[str, list[list[Any]]]) -> dict[Cell, Value]:
 def _is_no_day(value: Any) -> bool:
     """Whether a result cannot be shown as a day: Excel has hash signs for it."""
     number = isinstance(value, int | float) and not isinstance(value, bool)
-    return number and not 0 <= value < 2_958_466
+    return number and not 61 <= value < 2_958_466
 
 
 def _format_of(value: Any, kind: str) -> str:
     if isinstance(value, bool) or not isinstance(value, int | float | date):
         return "General"
-    if kind == "general" and isinstance(value, int | float) and abs(value) >= _MOST_PLAIN:
+    if kind == "general" and not isinstance(value, date) and _MOST_PLAIN <= abs(value) < 1e21:
         return "0" if float(value).is_integer() else "0.00"
     return _FORMATS[kind]
 
@@ -195,7 +199,10 @@ def _fill(
             else:
                 cell.value = held
             if kind == "date" and _is_no_day(value):
-                raise Broken(f"{named((sheet.title, column, row))}: in a column of dates, no date")
+                raise Broken(
+                    f"{named((sheet.title, column, row))}: {value:.15g} is no date, as its column"
+                    " has them: a count of days goes into a column of integers"
+                )
             cell.number_format = _format_of(value, kind)
             cell.border = _GRID
             text = ready(_as_seen(value, kind))
@@ -209,10 +216,22 @@ def _fill(
                 cell.font, cell.fill, cell.alignment = head, fill, wrapped
     for column, wide in enumerate(widest, 1):
         letter = get_column_letter(column)
-        sheet.column_dimensions[letter].width = max(wide * _SLACK + 2, _NARROWEST)
+        sheet.column_dimensions[letter].width = min(max(wide * _SLACK + 2, _NARROWEST), 255.0)
     sheet.freeze_panes = "A2"
     if len(rows) > 1:
         sheet.auto_filter.ref = f"A1:{get_column_letter(len(kinds))}{len(rows)}"
+
+
+def _pieces(text: str, room: float) -> Iterator[str]:
+    """A text, in as many parts as it needs: what is beyond the highest row nobody sees."""
+    if len(text) < 2 or lines_in(text, PLAIN, room) * _LINE_HIGH <= _HIGHEST:
+        yield text
+        return
+    half = len(text) // 2
+    gap = max(text.rfind(" ", 1, half), text.rfind(_LINE, 1, half))
+    place = half if gap < 0 else gap + 1
+    yield from _pieces(text[:place], room)
+    yield from _pieces(text[place:], room)
 
 
 def _write_below(sheet: Worksheet, section: Section, columns: int, row: int) -> None:
@@ -225,9 +244,9 @@ def _write_below(sheet: Worksheet, section: Section, columns: int, row: int) -> 
         known = last <= max(columns, 1)
         letter = get_column_letter(last)
         room += sheet.column_dimensions[letter].width if known else _USUAL
-    for one in (*section.paragraphs, *(f"• {point}" for point in section.bullets)):
-        if _long(one) > _LONGEST_WORDS:
-            raise Broken(f"a paragraph in a sheet has {_LONGEST_WORDS} characters at most")
+    inside = room * width_of("0", PLAIN) / 1.12
+    texts = (*section.paragraphs, *(f"• {point}" for point in section.bullets))
+    for one in (piece for text in texts for piece in _pieces(text, inside)):
         cell = sheet.cell(row, 1)
         _write_words(cell, one)
         cell.font = Font(name=_FONT, size=10)
@@ -235,8 +254,7 @@ def _write_below(sheet: Worksheet, section: Section, columns: int, row: int) -> 
         if last > 1:
             sheet.merge_cells(start_row=row, end_row=row, start_column=1, end_column=last)
         # A row with cells that are joined does not grow by itself.
-        lines = lines_in(one, PLAIN, room * width_of("0", PLAIN) / 1.12)
-        sheet.row_dimensions[row].height = min(lines * _LINE_HIGH, 409.0)
+        sheet.row_dimensions[row].height = lines_in(one, PLAIN, inside) * _LINE_HIGH
         row += 1
 
 

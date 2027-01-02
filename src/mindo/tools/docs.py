@@ -51,7 +51,8 @@ _TABLE = {
             "type": "array",
             "items": {"enum": ["general", "integer", "decimal", "percent", "won", "date"]},
             "description": "For xlsx alone: how the numbers of each column are shown. With percent"
-            " 0.125 is 12.5%; a date is given as 2027-01-02.",
+            " 0.125 is 12.5%; a date is given as 2027-01-02. A formula that comes to a date"
+            " stands in a column of dates, one that comes to a count of days does not.",
         },
     },
     "required": ["columns", "rows"],

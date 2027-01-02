@@ -13,6 +13,9 @@ from test_f021_docs_common import NASTY, SAID, Writing, postgres, world  # noqa:
 
 from mindo import docs
 from mindo.docs import MAKERS, Broken, Maker, make, read
+from mindo.docs.measure import PLAIN, lines_in, load_fonts, width_of
+
+LONG = "주문은 모두 7건이며 지난주보다 2건 늘었습니다. "
 
 ROWS = [["연필", 3, 500], ["지우개", 4, 1200.5], ["합계", {"formula": "SUM(B2:B3)"}, None]]
 ORDERS = {
@@ -163,7 +166,11 @@ def test_ac_010_3_formulas_are_taken(formula: str) -> None:
         ("'http://x.kr/[a.xlsx]b'!A1", "there is no sheet"),
         ("없는시트!A1", "there is no sheet"),
         ("!B2", "in quotes"),
-        ("2월!B2", "one too many"),
+        ("1월!B2", "in quotes"),
+        ("SUM(1월!B2)", "in quotes"),
+        ("SUM(B:B)", "name the cells"),
+        ("SUM (B2:B3)", "right behind its function"),
+        ("2 월!B2", "one too many"),
         ("둘째 표!A2", "in quotes"),
         ("TOTAL", "cannot be read"),
         ("B2:B3", "a block of cells stands"),
@@ -346,6 +353,12 @@ MIXED = [
         ('"10%"+0', 0.1),
         ("+A4", "나*"),
         ('COUNT("가",1,"2")', 2),
+        ('COUNTIF(E2:E4,"<>")', 1),
+        ('COUNTIF(E2:E4,"=")', 2),
+        ("COUNTBLANK(E2:E4)", 2),
+        ('VALUE("2027/1/2")', 46389),
+        ('-E2&""', "0"),
+        ('LEN("😀가")', 3),
         ('1E20&""', "1E+20"),
         ("SUM(" + ",".join(["1"] * 255) + ")", 255),
         ('SUMPRODUCT(--(A2:A4="102"),C2:C4)', 7),
@@ -390,6 +403,83 @@ def test_ac_010_3_errors_are_told_and_never_end_the_work(formula: str, says: str
     rows = [[*row, {"formula": formula} if at == 0 else None] for at, row in enumerate(MIXED)]
     with pytest.raises(Broken, match=says):
         make("xlsx", read(table(list("abcdef"), rows)))
+
+
+@pytest.mark.ac("AC-010-3")
+def test_ac_010_3_results_come_in_the_order_in_which_they_are_needed() -> None:
+    """Whatever stands first: a formula may look at those below it, and at other sheets."""
+    rows = [
+        [1, {"formula": "B3+1"}],
+        [2, {"formula": "B4*10"}],
+        [3, {"formula": "SUM(A2:A4)+'둘'!A3"}],
+        [None, {"formula": 'IF(B2>0,"","없음")'}],
+        [None, {"formula": 'COUNTIF(B2:B5,"<>")+COUNTBLANK(B5:B5)'}],
+    ]
+    given = table(["a", "b"], rows)
+    given["sections"][0]["heading"] = "하나"
+    other = {"columns": ["n"], "rows": [[{"formula": "A3*2"}], [{"formula": "2+3"}]]}
+    given["sections"].append({"heading": "둘", "table": other})
+    made = make("xlsx", read(given))
+    assert made.amiss == ()
+    found = load_workbook(io.BytesIO(made.content), data_only=True)
+    assert [found["하나"][f"B{row}"].value or "" for row in range(2, 7)] == [111, 110, 11, "", 5]
+    assert [found["둘"][f"A{row}"].value for row in (2, 3)] == [10, 5]
+
+
+@pytest.mark.ac("AC-010-3")
+def test_ac_010_3_what_is_looked_up_may_stand_beside_a_long_number() -> None:
+    rows = [[1234567890123456, "이", 2], ["나", "박", {"formula": "VLOOKUP(A3,A2:B3,2,0)"}]]
+    rows.append([None, None, {"formula": 'VLOOKUP("1234567890123456",A2:C2,3,0)'}])
+    made = make("xlsx", read(table(["번호", "이름", "값"], rows)))
+    assert made.amiss == ()
+    found = load_workbook(io.BytesIO(made.content), data_only=True).active
+    assert (found["C3"].value, found["C4"].value) == ("박", 2)
+
+
+@pytest.mark.ac("AC-010-3")
+def test_ac_010_3_numbers_at_the_edge_pass_their_check() -> None:
+    rows = [[-0.0], [82238700000000000000000], [10**20], [12345678901234.56], [-5e-300], [1e300]]
+    for kind in ("general", "won"):
+        made = make("xlsx", read(table(["a"], rows, formats=[kind])))
+        assert made.amiss == ()
+        sheet = book(made.content).active
+        assert sheet["A3"].value == "82238700000000000000000"
+        assert sheet["A5"].value == 12345678901234.56
+        assert sheet.column_dimensions["A"].width <= 255
+
+
+@pytest.mark.ac("AC-010-3")
+def test_ac_010_3_words_that_are_gone_through_count_as_well() -> None:
+    rows = [["가나" * 10_000, {"formula": 'COUNTIF(A$2:A$101,"*a*b*c*")'}]] * 100
+    with pytest.raises(Broken, match="too many cells"):
+        make("xlsx", read(table(["a", "b"], rows * 2)))
+
+
+@pytest.mark.ac("AC-010-3")
+@pytest.mark.parametrize("text", [LONG * 300, "가" * 9_000, "줄\n" * 200])
+def test_ac_010_3_long_paragraph_is_seen_to_its_end(text: str) -> None:
+    """A row is 409 points high at most, and what does not fit into it is cut off."""
+    made = make("xlsx", read({"sections": [{"paragraphs": [text, "끝"]}]}))
+    assert made.amiss == ()
+    sheet = book(made.content).active
+    cells = [sheet.cell(row, 1) for row in range(1, sheet.max_row + 1)]
+    assert len(cells) > 2 and cells[-1].value == "끝"
+    assert "".join(one.value for one in cells[:-1]) == text.rstrip(chr(10))
+    load_fonts()
+    for one in cells:
+        high = sheet.row_dimensions[one.row].height
+        assert high <= 409
+        assert lines_in(one.value, PLAIN, 80 * width_of("0", PLAIN)) * 16 <= high
+
+
+@pytest.mark.ac("AC-010-5")
+@pytest.mark.parametrize("kind", ["xlsx", "csv", "md", "html", "txt", "pdf", "pptx"])
+def test_ac_010_5_amounts_keep_their_last_figure(kind: str) -> None:
+    rows = [[12345678901234.56, -0.0, 0.7 + 0.1]]
+    made = make(kind, read({"sections": [{"table": {"columns": list("abc"), "rows": rows}}]}))
+    assert made.amiss == ()
+    said = MAKERS[kind].open(made.content).text
+    assert "12345678901234.56" in said and "0.8" in said and "-0" not in said
 
 
 @pytest.mark.ac("AC-010-3")
@@ -445,10 +535,10 @@ def test_ac_010_3_formulas_cannot_take_all_there_is() -> None:
 
 
 @pytest.mark.ac("AC-010-3")
-@pytest.mark.parametrize("formula", ["A2-99999", "A2*99"])
+@pytest.mark.parametrize("formula", ["A2-99999", "A2*99", "A2-A2+3", "COUNTA(A2:A2)"])
 def test_ac_010_3_result_that_is_no_day_is_told(formula: str) -> None:
     rows = [["2027-01-02", {"formula": formula}]]
-    with pytest.raises(Broken, match=r"B2 of .*no date"):
+    with pytest.raises(Broken, match=r"B2 of .*is no date"):
         make("xlsx", read(table(["a", "b"], rows, formats=["date", "date"])))
 
 
@@ -527,12 +617,10 @@ def test_ac_010_3_length_is_counted_as_excel_does() -> None:
     picture = chr(0x1F600)
     with pytest.raises(Broken, match="31 characters at most"):
         make("xlsx", read({"sections": [{"heading": picture * 16, "paragraphs": ["가"]}]}))
-    for given in (
-        table(["a"], [[picture * 17_000]]),
-        {"sections": [{"paragraphs": [picture * 17_000]}]},
-    ):
-        with pytest.raises(Broken, match="32767 characters at most"):
-            make("xlsx", read(given))
+    with pytest.raises(Broken, match="32767 characters at most"):
+        make("xlsx", read(table(["a"], [[picture * 17_000]])))
+    # A paragraph goes on in the next row.
+    assert make("xlsx", read({"sections": [{"paragraphs": [picture * 17_000]}]})).amiss == ()
 
 
 @pytest.mark.ac("AC-010-3")
