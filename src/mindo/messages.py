@@ -334,3 +334,45 @@ def waits_for_approval(number: int | None) -> str:
         f" '{DENY} {number}'이라고만 적어야 정해지며, 이 글은 답으로 보지 않았습니다."
         " 남긴 글은 그 뒤에 함께 보겠습니다. 그만두려면 '멈춰'라고 적어 주세요."
     )
+
+
+_KINDS = {
+    "pdf": "PDF",
+    "pptx": "PowerPoint(.pptx)",
+    "xlsx": "Excel(.xlsx)",
+    "docx": "Word(.docx)",
+    "md": "Markdown(.md)",
+    "csv": "CSV",
+    "txt": "TXT",
+    "html": "HTML",
+}
+
+
+def cannot_make(kind: str, kinds: list[str], offer: str) -> str:
+    named = ", ".join(_KINDS.get(one, one) for one in kinds)
+    shown = "".join(char for char in kind if char.isalnum())[:20].upper() or "요청하신"
+    return (
+        f"{shown} 형식의 파일은 만들 수 없습니다. 만들 수 있는 형식: {named}."
+        f" 대신 {_KINDS.get(offer, offer)} 파일로 만들어 드릴 수 있습니다."
+    )
+
+
+_AMISS = {
+    "not_made": "파일을 만들지 못했습니다",
+    "not_opened": "만든 파일이 열리지 않습니다",
+    "no_page": "내용이 한 쪽도 없습니다",
+    "lost": "깨진 글자(U+FFFD)가 있습니다",
+    "missing": "이 글이 빠졌습니다: {}",
+    "more_missing": "그 밖에 {}곳이 더 빠졌습니다",
+    "font": "글꼴 {}이(가) 파일에 들어 있지 않습니다",
+}
+
+
+def document_failed(name: str, times: int, amiss: list[tuple[str, str]]) -> str:
+    head = f"'{name}' 파일을 {times}번 만들었으나 검사를 통과하지 못해 보내지 않았습니다."
+    lines = [f"- {_AMISS[kind].format(what)}" for kind, what in amiss]
+    return chr(10).join([head, "어긋난 점:", *lines])
+
+
+def here_is(name: str) -> str:
+    return f"'{name}' 파일입니다."

@@ -1,0 +1,63 @@
+"""The kinds of files that can be made."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from mindo.docs import text
+from mindo.docs.check import Seen
+from mindo.docs.spec import Document
+
+
+@dataclass(frozen=True)
+class Maker:
+    """One kind of file: how it is made, and how it is opened again."""
+
+    make: Callable[[Document], bytes]
+    open: Callable[[bytes], Seen]
+
+
+# By the ending of the file, in the order in which they are named to people.
+MAKERS: dict[str, Maker] = {
+    "md": Maker(text.make_md, text.open_md),
+    "csv": Maker(text.make_csv, text.open_csv),
+    "txt": Maker(text.make_txt, text.open_txt),
+    "html": Maker(text.make_html, text.open_html),
+}
+_ALSO = {
+    "markdown": "md",
+    "text": "txt",
+    "htm": "html",
+    "powerpoint": "pptx",
+    "excel": "xlsx",
+    "word": "docx",
+}
+# What does best in place of a kind that cannot be made.
+_INSTEAD = {
+    "hwp": "docx",
+    "hwpx": "docx",
+    "doc": "docx",
+    "odt": "docx",
+    "rtf": "docx",
+    "pages": "docx",
+    "xls": "xlsx",
+    "ods": "xlsx",
+    "numbers": "xlsx",
+    "tsv": "csv",
+    "ppt": "pptx",
+    "odp": "pptx",
+    "key": "pptx",
+}
+
+
+def kind_of(wanted: str) -> str:
+    """The kind that is meant, however it is written; it may be one that cannot be made."""
+    name = wanted.strip().lower().lstrip(".").strip()
+    return _ALSO.get(name, name)
+
+
+def instead_of(kind: str) -> str:
+    """The kind to offer for one that cannot be made."""
+    for one in (_INSTEAD.get(kind, "pdf"), "pdf"):
+        if one in MAKERS:
+            return one
+    return "html"
