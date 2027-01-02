@@ -480,6 +480,7 @@ def test_ac_010_1_page_is_turned_where_that_keeps_words_whole(
     assert broken_in_two(made.content, {str(cell)}) == set()
 
 
+WIDE = "".join(chr(ord(one) + 0xFEE0) for one in "12,345,678")
 CONTRACT = ["번호", "계약명", "거래처", "담당", "계약일", "금액", "상태", "비고", "연락처"]
 
 
@@ -543,3 +544,45 @@ def test_ac_010_1_numbers_get_their_room_before_words_do(gap: str) -> None:
     made = make("pdf", read({"sections": [{"table": table}]}))
     assert made.amiss == ()
     assert broken_in_two(made.content, {number}) == set()
+
+
+@pytest.mark.ac("AC-010-1")
+@pytest.mark.parametrize("rows", [5, 35, 100])
+def test_ac_010_1_table_begins_right_below_its_heading(rows: int) -> None:
+    table = {"columns": ["거래처", "금액"], "rows": [["한빛상사", "12,345,678원"]] * rows}
+    sections = [{"paragraphs": ["짧은 요약입니다."]}, {"heading": "거래처별", "table": table}]
+    made = make("pdf", read({"title": "보고", "sections": sections}))
+    first = PdfReader(io.BytesIO(made.content)).pages[0].extract_text()
+    assert "거래처별" in first and first.count("한빛상사") >= min(rows, 25)
+
+
+@pytest.mark.ac("AC-010-1")
+def test_ac_010_1_heading_does_not_stand_alone_at_the_end_of_a_page() -> None:
+    for lines in range(20, 32):
+        sections = [
+            {"paragraphs": ["줄"] * lines},
+            {"heading": "새로운 절", "paragraphs": ["그 아래의 글"]},
+        ]
+        made = make("pdf", read({"sections": sections}))
+        for page in PdfReader(io.BytesIO(made.content)).pages:
+            text = page.extract_text()
+            assert ("새로운 절" in text) == ("그 아래의 글" in text), lines
+
+
+@pytest.mark.ac("AC-010-1")
+@pytest.mark.parametrize("number", [WIDE, "12,345,678", "2027-01-02"])
+def test_ac_010_1_gap_that_does_not_part_lines_is_a_gap_like_others(number: str) -> None:
+    words = chr(0xA0).join(["사무실", "이전", number, "설계", "용역"] * 12)
+    table = {"columns": [f"열{n}" for n in range(6)], "rows": [[words] * 3 + [number] * 3]}
+    made = make("pdf", read({"sections": [{"paragraphs": [words], "table": table}]}))
+    assert made.amiss == ()
+    assert broken_in_two(made.content, {number}) == set()
+
+
+@pytest.mark.ac("AC-010-1")
+def test_ac_010_1_letters_are_made_smaller_before_words_are_broken() -> None:
+    word = "가나다라마바사아자차카타파"
+    table = {"columns": [f"열{n}" for n in range(7)], "rows": [[f"{word} 그리고 {word}"] * 7]}
+    made = make("pdf", read({"sections": [{"table": table}]}))
+    assert made.amiss == ()
+    assert broken_in_two(made.content, {word}) == set()

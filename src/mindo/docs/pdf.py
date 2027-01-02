@@ -17,7 +17,14 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Flowable, LongTable, Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import (
+    CondPageBreak,
+    Flowable,
+    LongTable,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+)
 from reportlab.platypus.doctemplate import LayoutError
 
 from mindo.docs.check import Seen, visible
@@ -31,9 +38,9 @@ _MOST_ROWS = 10_000
 _SIZES = (9.0, 7.5, 6.5)  # of the words in a table, as many columns ask for
 # A word with a figure in it is a number, a date, a code: broken in two it would be read as
 # another one. Longer ones have to be broken somewhere.
-_FIGURE = re.compile("[0-9]")
 _LONGEST_PIECE = 24
 _MOST_TOLD = 10
+_LEAST_BELOW = 90.0  # points from a heading to the end of the page
 _LINE = chr(10)
 _fonts = threading.Lock()
 
@@ -47,7 +54,6 @@ def _style(name: str, size: float, **more: Any) -> ParagraphStyle:
         leading=size * 1.6,
         bulletFontName=_PLAIN,
         bulletFontSize=size,
-        keepWithNext=bold,
         **more,
     )
 
@@ -67,12 +73,10 @@ def _load_fonts() -> None:
 
 
 def _ready(text: str) -> str:
-    """Text as the font can show it: every gap is one that it has, and what shows nothing is
-    left out. Nothing is measured or drawn that has not been through this."""
-    there = pdfmetrics.getFont(_PLAIN).face.charToGlyph
+    """Text as the font can show it: every gap is a space, and what shows nothing is left out.
+    Nothing is measured or drawn that has not been through this."""
     return "".join(
-        " " if char.isspace() and char != _LINE and ord(char) not in there else char
-        for char in visible(text).expandtabs(4)
+        " " if char.isspace() and char != _LINE else char for char in visible(text).expandtabs(4)
     )
 
 
@@ -118,13 +122,13 @@ def _marked(text: str) -> str:
 
 
 def _must_be_whole(word: str) -> bool:
-    return _FIGURE.search(word) is not None and len(word.strip()) <= _LONGEST_PIECE
+    return any(map(str.isdecimal, word)) and len(word.strip()) <= _LONGEST_PIECE
 
 
 def _breaks_a_number(text: str, paragraph: Paragraph, width: float) -> bool:
     """Whether a number is broken in two when this is laid out. That is not worked out here,
     but seen from the lines that the layout has made."""
-    if _FIGURE.search(text) is None:
+    if not any(map(str.isdecimal, text)):
         return False
     paragraph.wrap(width, 1e6)
     drawn: list[str] = []
@@ -285,6 +289,8 @@ def _flow(document: Document, tables: list[_Measured], room: float) -> list[Flow
         flow.append(Paragraph(_marked(_ready(document.title)), _TITLE))
     for section in document.sections:
         if section.heading:
+            # It does not stand by itself at the end of a page.
+            flow.append(CondPageBreak(_LEAST_BELOW))
             flow.append(Paragraph(_marked(_ready(section.heading)), _HEADING))
         flow += [Paragraph(_marked(_ready(one)), _TEXT) for one in section.paragraphs]
         flow += [
