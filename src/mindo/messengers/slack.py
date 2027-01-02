@@ -12,6 +12,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -30,6 +31,7 @@ from mindo.messengers.base import (
     Progress,
     Refused,
 )
+from mindo.words import APPROVE, DENY
 
 _LOG = logging.getLogger(__name__)
 _API = "https://slack.com/api/"
@@ -42,6 +44,8 @@ _MOST_PAGES = 2_000
 _LONGEST_TEXT = 3_800
 _EVENT = "mindo_message"
 _SIGN = "eyes"
+_BUTTONS = {"mindo_approve": (APPROVE, "primary"), "mindo_deny": (DENY, "danger")}
+_LONGEST_IN_BLOCK = 2_900
 # For how long files that were uploaded and not shared are counted on to be there.
 _KEPT = 600.0
 _ESCAPED = re.compile(r"<([^<>]*)>")
@@ -56,6 +60,7 @@ SCOPES = (
     "groups:history",
     "im:history",
     "im:read",
+    "im:write",
     "reactions:write",
     "users:read",
 )
@@ -72,6 +77,8 @@ _NO_ACCESS = (
     "token_expired",
     "token_revoked",
 )
+# Errors that say that nothing can be written there, whatever it is.
+_NOWHERE = ("channel_not_found", "is_archived", "not_in_channel", "user_not_found")
 _BUSY = ("ratelimited", "rate_limited")
 # Errors that pass, sooner or later.
 _FOR_NOW = (
@@ -115,6 +122,32 @@ def _parts(body: str) -> list[str]:
     return [html.escape(part, quote=False) for part in parts if part.strip()] or [" "]
 
 
+def _asking(body: str, number: int) -> list[dict[str, Any]]:
+    """The message as blocks: the text as it is, without any of it being made bold or a link,
+    and the buttons."""
+    blocks: list[dict[str, Any]] = []
+    rest = body
+    while rest:
+        size = min(len(rest), _LONGEST_IN_BLOCK)
+        while len(html.escape(rest[:size], quote=False)) > _LONGEST_IN_BLOCK:
+            size -= max(1, size // 10)
+        words = html.escape(rest[:size], quote=False)
+        text = {"type": "plain_text", "text": words, "emoji": False}
+        blocks.append({"type": "section", "text": text, "expand": True})
+        rest = rest[size:]
+    buttons = [
+        {
+            "type": "button",
+            "action_id": name,
+            "text": {"type": "plain_text", "text": word},
+            "style": style,
+            "value": str(number),
+        }
+        for name, (word, style) in _BUTTONS.items()
+    ]
+    return [*blocks, {"type": "actions", "elements": buttons}]
+
+
 def _own_words(event: Mapping[str, Any]) -> str:
     """What somebody wrote themselves. Where the text is empty, it stands in the blocks."""
     text = str(event.get("text") or "")
@@ -147,6 +180,15 @@ def _texts_in(block: Any) -> Iterator[str]:
                 yield from _texts_in(block.get(key))
 
 
+@dataclass(frozen=True)
+class _Pressed:
+    """Buttons that were pressed. It cannot be fetched again what was: Slack is told that it
+    has come only when it has been kept."""
+
+    messages: list[Incoming]
+    envelope: str
+
+
 class Slack:
     """The connection to one workspace."""
 
@@ -164,7 +206,7 @@ class Slack:
         self._http = httpx.AsyncClient(transport=transport, timeout=_SECONDS)
         self._socket: ClientConnection | None = None
         self._reading: asyncio.Task[None] | None = None
-        self._came: asyncio.Queue[Incoming | NotConnected] = asyncio.Queue()
+        self._came: asyncio.Queue[Incoming | _Pressed | NotConnected] = asyncio.Queue()
         self._names: dict[str, str] = {}
         self._user = self._bot_id = ""  # who mindo is there
         self._granted: frozenset[str] | None = None
@@ -288,6 +330,11 @@ class Slack:
                     # A connection lives for a few hours; then a new one is asked for.
                     reason = f"Slack ended the connection ({envelope.get('reason')})"
                     break
+                if envelope.get("type") == "interactive":
+                    said = await self._pressed(envelope.get("payload") or {})
+                    if said:
+                        self._came.put_nowait(_Pressed(said, str(envelope.get("envelope_id"))))
+                        continue
                 if envelope.get("envelope_id"):
                     # It may be lost from here on, and is then fetched after connecting anew.
                     await socket.send(json.dumps({"envelope_id": envelope["envelope_id"]}))
@@ -309,7 +356,16 @@ class Slack:
             one = await self._came.get()
             if isinstance(one, NotConnected):
                 raise one
-            yield one
+            if isinstance(one, Incoming):
+                yield one
+                continue
+            for message in one.messages:
+                yield message
+            # Whoever asks for the next one has dealt with these. Were it lost before, Slack
+            # shows a warning at the button, and it can be pressed again.
+            if self._socket is not None:
+                with contextlib.suppress(WebSocketException, OSError):
+                    await self._socket.send(json.dumps({"envelope_id": one.envelope}))
 
     async def _name(self, user: str) -> str:
         if user not in self._names:
@@ -384,6 +440,42 @@ class Slack:
             ),
         )
 
+    async def _pressed(self, payload: Mapping[str, Any]) -> list[Incoming]:
+        """A button that somebody has pressed, as if they had written what stands for it."""
+        if payload.get("type") != "block_actions":
+            return []
+        user = str((payload.get("user") or {}).get("id") or "")
+        container, message = payload.get("container") or {}, payload.get("message") or {}
+        where = str((payload.get("channel") or {}).get("id") or container.get("channel_id") or "")
+        under = str(
+            message.get("thread_ts")
+            or container.get("thread_ts")
+            or message.get("ts")
+            or container.get("message_ts")
+            or ""
+        )
+        said = []
+        for one in payload.get("actions") or []:
+            word, _ = _BUTTONS.get(str(one.get("action_id")), ("", ""))
+            number, at = str(one.get("value") or ""), str(one.get("action_ts") or "")
+            if not (word and number.isascii() and number.isdigit() and at and user):
+                continue
+            if not (where and under):
+                continue
+            said.append(
+                Incoming(
+                    conversation=where,
+                    message=f"pressed-{at}-{user}",
+                    thread=under,
+                    sender=user,
+                    sender_name=await self._name(user),
+                    body=f"{word} {number}",
+                    sent_at=_when(at),
+                    direct=where.startswith("D"),
+                )
+            )
+        return said
+
     async def _pages(
         self, method: str, given: Mapping[str, Any], patient: bool = True
     ) -> AsyncIterator[dict[str, Any]]:
@@ -441,6 +533,13 @@ class Slack:
                 break
         return found
 
+    def written_at(self, message: str) -> datetime:
+        return _when(message)
+
+    async def open_direct(self, user: str) -> str:
+        opened = await self._call("conversations.open", {"users": user}, patient=False)
+        return str((opened.get("channel") or {})["id"])
+
     def _now(self) -> float:
         """The time as Slack has it, which is the one that messages are found by."""
         return time.time() + self._ahead
@@ -476,7 +575,46 @@ class Slack:
     ) -> str:
         # Slack takes no message without a word.
         words = body if body.strip() else ", ".join(file.name for file in files) or "-"
-        parts = _parts(words)
+        parts = [{"text": part} for part in _parts(words)]
+        first = await self._put(conversation, thread, parts, client_tag, progress)
+        if files and not progress.done.get("shared"):
+            await self._attach(conversation, thread or first, files, progress)
+            await progress.note(shared=True)
+        return first
+
+    async def request_approval(
+        self,
+        conversation: str,
+        thread: str | None,
+        body: str,
+        number: int,
+        client_tag: str,
+        progress: Progress,
+    ) -> str:
+        if not progress.done.get("plain"):
+            asked = {"text": _parts(body)[0], "blocks": _asking(body, number)}
+            try:
+                return await self._put(conversation, thread, [asked], client_tag, progress)
+            except Refused as error:
+                if error.code in _NOWHERE:
+                    raise
+                # Without the buttons it can be answered in words.
+                _LOG.warning("Slack takes no buttons: %s", error)
+                await progress.note(plain=True)
+        # What stands in it must not be taken for the marks of bold text and the like.
+        plain = [{"text": part, "mrkdwn": False} for part in _parts(body)]
+        return await self._put(conversation, thread, plain, client_tag, progress)
+
+    async def _put(
+        self,
+        conversation: str,
+        thread: str | None,
+        parts: Sequence[Mapping[str, Any]],
+        client_tag: str,
+        progress: Progress,
+    ) -> str:
+        """Post the pieces of one message, or those that are still missing; gives the ID of
+        the first."""
         done = progress.done
         for number in range(int(done.get("sent", 0)), len(parts)):
             under = thread or done.get("first")
@@ -499,7 +637,7 @@ class Slack:
                 given = {
                     "channel": conversation,
                     "thread_ts": under,
-                    "text": parts[number],
+                    **parts[number],
                     "unfurl_links": False,
                     "unfurl_media": False,
                     "metadata": {"event_type": _EVENT, "event_payload": mark},
@@ -510,10 +648,7 @@ class Slack:
                     await progress.note(sending=None)  # that is an answer: it is not there
                     raise
             first = {"first": there} if number == 0 else {}
-            await progress.note(sent=number + 1, sending=None, **first)
-        if files and not done.get("shared"):
-            await self._attach(conversation, thread or str(done["first"]), files, progress)
-            await progress.note(shared=True)
+            await progress.note(sent=number + 1, sending=None, last=there, **first)
         return str(done["first"])
 
     async def _post(self, given: Mapping[str, Any]) -> dict[str, Any]:

@@ -125,13 +125,15 @@ class Registry:
             return Outcome("forbidden", _FORBIDDEN)
         if action_class == "approval" or begin is not None:
             try:
-                mark = fingerprint(name, arguments)
-                what = redactor.text(describe(name, arguments))
+                does = {key: one for key, one in arguments.items() if key != tool.reason}
+                mark = fingerprint(name, does)
+                what = redactor.text(describe(name, does))
+                why = redactor.text(str(arguments.get(tool.reason or "") or ""))
             except Exception as error:
                 # Arguments nested so deep that they can be read but not written out.
                 return Outcome("failed", f"The arguments cannot be read: {type(error).__name__}.")
             if action_class == "approval" and (type(approved) is not str or approved != mark):
-                return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, tool.reversible)
+                return Outcome("needs_approval", _NEEDS_APPROVAL, mark, what, why, tool.reversible)
             if begin is not None:
                 await begin(Begun(action_class != "read", mark, what))
         try:

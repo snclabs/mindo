@@ -125,7 +125,11 @@ def describe(name: str, arguments: Mapping[str, Any]) -> str:
     reads is what will run.
     """
     written = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=_plain)
-    text = f"{name} {written}"
+    return plainly(f"{name} {written}")
+
+
+def plainly(text: str) -> str:
+    """The text with everything written out that does not show for what it is."""
     if text.isascii() and text.isprintable():
         return text  # nothing in it to write out: most calls
     shown: list[str] = []

@@ -33,6 +33,8 @@ class Played:
         self.asked: list[tuple[str, str, bool]] = []  # with whether it was begun before
         self.written: list[Incoming] = []  # what can be fetched
         self.direct: dict[str, str] = {}
+        self.can_open: dict[str, str] = {}  # the conversations that can be begun with users
+        self.buttons: list[int] = []  # the approvals that were asked for with buttons
         self.acknowledged: list[Incoming] = []
         self.ack_answers: list[Exception] = []
         self.closed: set[str | None] = set()  # conversations and threads that cannot be read
@@ -111,6 +113,27 @@ class FakeAdapter:
         if "direct" in self.played.closed:
             raise Refused("missing_scope", "missing_scope (im:read)")
         return {user: one for user, one in self.played.direct.items() if user in users}
+
+    def written_at(self, message: str) -> datetime:
+        return self.now()
+
+    async def open_direct(self, user: str) -> str:
+        if user not in self.played.can_open:
+            raise Refused("missing_scope", "missing_scope (im:write)")
+        self.played.direct[user] = self.played.can_open[user]
+        return self.played.can_open[user]
+
+    async def request_approval(
+        self,
+        conversation: str,
+        thread: str | None,
+        body: str,
+        number: int,
+        client_tag: str,
+        progress: Progress,
+    ) -> str:
+        self.played.buttons.append(number)
+        return await self.send(conversation, thread, body, (), client_tag, progress)
 
     async def send(
         self,

@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 import psycopg
 
-from mindo import messages
+from mindo import approvals, messages
 from mindo.llm import Checked, Message, Reply, ToolCall, check_calls
 from mindo.messengers import outbox
 from mindo.queue import Lease, LeaseLost, Stopped
@@ -58,6 +58,7 @@ _MEANWHILE = (
     " Read it below, and make the call again if it is still right."
 )
 _TOO_LATE = "This was not begun: the call before it was the last one of this reply."
+_NOT_APPROVED = "This was not begun: there is no approval for it that was not used before."
 _KEEPS_STOPPING = "mindo was stopped each time this ran. It is not tried again."
 
 
@@ -77,6 +78,8 @@ class Approved:
     reply: int
     call: str
     fingerprint: str
+    # Where it is written down: it is used up there as the call begins, and only once.
+    number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -370,6 +373,43 @@ class Journal:
         """What was to be approved is not done."""
         await self._result(call, "refused", why)
 
+    def open_call(self, reply: int, call: str) -> ToolCall | None:
+        """The call of this reply, when that is the last one and nothing has come of it yet."""
+        last, after = self._last_reply()
+        if last is None or last.id != reply:
+            return None
+        if any(e.kind == "result" and e.payload["call"] == call for e in after):
+            return None
+        return next((one for one in _calls(last) if one.id == call), None)
+
+    def begun(self, call: str) -> bool:
+        """Whether this call of the last reply was begun before."""
+        _, after = self._last_reply()
+        return any(e.kind == "intent" and e.payload["call"] == call for e in after)
+
+    async def wait_for_approval(
+        self, needed: NeedsApproval, ask: Callable[[psycopg.AsyncConnection], Awaitable[None]]
+    ) -> bool:
+        """The task waits for an approver to answer what ask puts to them. Gives False when
+        somebody has written in the meantime: the LLM has to see that first."""
+        last, _ = self._last_reply()
+        assert last is not None  # noqa: S101
+        reply = last
+
+        async def leave(connection: psycopg.AsyncConnection) -> dict[str, Any]:
+            await self._look_for_words(connection, reply)
+            await ask(connection)
+            await self._lease.move_in(connection, TaskStatus.WAITING_APPROVAL)
+            return {}
+
+        moved = {"to": str(TaskStatus.WAITING_APPROVAL), "call": needed.call.id}
+        try:
+            await self._keep("moved", "mindo", moved, leave)
+        except _Meanwhile:
+            await self._result(needed.call, "not_begun", _MEANWHILE)
+            return False
+        return True
+
     def _last_reply(self) -> tuple[Event | None, list[Event]]:
         """What the LLM said last, and all that came after it."""
         for place in range(len(self._events) - 1, -1, -1):
@@ -416,7 +456,7 @@ class Journal:
             else:
                 mark = None
                 if approved and (approved.reply, approved.call) == (last.id, one.call.id):
-                    mark = approved.fingerprint
+                    mark = approved
                 outcome = await self._run(last, one.call, one.arguments, mark)
                 if outcome is not None:
                     return NeedsApproval(last.id, one.call, outcome)
@@ -472,7 +512,7 @@ class Journal:
             raise _Meanwhile
 
     async def _run(
-        self, reply: Event, call: ToolCall, arguments: Mapping[str, Any], approved: str | None
+        self, reply: Event, call: ToolCall, arguments: Mapping[str, Any], approved: Approved | None
     ) -> Outcome | None:
         if len(self._redactor.written(arguments, _LONGEST_ARGUMENTS + 1)) > _LONGEST_ARGUMENTS:
             await self._result(call, "refused", _TOO_MUCH)
@@ -497,6 +537,10 @@ class Journal:
                 if begun.changes:
                     if approved is None:
                         await self._look_for_words(connection, reply)
+                    elif approved.number is not None and not await approvals.use_in(
+                        connection, approved.number, self._lease.task, begun.fingerprint
+                    ):
+                        raise _HeldBack(_NOT_APPROVED)
                     action = await self._lease.begin_action_in(
                         connection, call.name, begun.fingerprint
                     )
@@ -516,7 +560,11 @@ class Journal:
                 await self._look_for_words(connection, reply)
 
         running = self._registry.call(
-            call.name, arguments, context=self._context, approved=approved, begin=begin
+            call.name,
+            arguments,
+            context=self._context,
+            approved=None if approved is None else approved.fingerprint,
+            begin=begin,
         )
         try:
             outcome = await self.unless_stopped(running, lambda: may_leave)

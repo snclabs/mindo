@@ -1,6 +1,7 @@
 """What mindo says in its own words, in one place. What an LLM writes is not here."""
 
 from mindo.tasks import TaskStatus
+from mindo.words import APPROVE, DENY
 
 _MOST_STEPS = 10
 _NAMES = {"api": "API", "web": "웹 화면", "desktop": "앱 화면"}
@@ -237,3 +238,99 @@ def minutes(seconds: float) -> str:
 
 def tokens(count: int) -> str:
     return f"LLM 토큰 {count:,}개"
+
+
+_REVERSIBLE = {"yes": "예", "no": "아니요", "unknown": "알 수 없음"}
+_DECIDED = {
+    "approved": "승인되었습니다",
+    "denied": "거절되었습니다",
+    "expired": "답이 없어 만료되었습니다",
+    "withdrawn": "작업이 끝나 거두었습니다",
+}
+
+
+def approval_wanted(
+    number: int,
+    task: int,
+    requester: str,
+    what: str,
+    why: str,
+    reversible: str,
+    hours: int,
+    *,
+    without_number: bool,
+) -> str:
+    how = f"승인자가 '{APPROVE} {number}' 또는 '{DENY} {number}'이라고만 답하면 정해집니다"
+    if without_number:
+        how += "(이 스레드에서는 번호를 빼도 됩니다)"
+    lines = [
+        f"[승인 요청] 작업 {task}(요청한 사람: {requester})에 승인이 필요합니다.",
+        f"할 일: {what}",
+        f"되돌릴 수 있는지: {_REVERSIBLE.get(reversible, reversible)}",
+        f"이유(mindo 의 설명): {why or '(적지 않음)'}",
+        # The number comes last: whoever can name it has been sent all of it.
+        f"승인 번호는 {number}번입니다. {how}. {hours}시간 안에 답이 없으면 하지 않습니다.",
+    ]
+    return chr(10).join(lines)
+
+
+def decided(number: int, approved: bool, by: str) -> str:
+    if approved:
+        return f"{by} 님이 승인 요청 {number}번을 승인했습니다. 이어서 진행합니다."
+    return f"{by} 님이 승인 요청 {number}번을 거절했습니다. 그 일은 하지 않습니다."
+
+
+def nobody_approved(number: int, hours: int) -> str:
+    return (
+        f"{hours}시간 동안 답이 없어 승인 요청 {number}번이 만료되었습니다. 그 일은 하지 않습니다."
+    )
+
+
+def decided_already(number: int, status: str, by: str | None) -> str:
+    who = f"({by})" if by and by != "mindo" else ""
+    return f"승인 요청 {number}번은 이미 {_DECIDED.get(status, '끝났습니다')}{who}."
+
+
+def no_right_to_approve() -> str:
+    return "승인 권한이 없습니다. 승인자로 등록된 사람만 승인하거나 거절할 수 있습니다."
+
+
+def no_such_approval(number: int) -> str:
+    return f"승인 요청 {number}번은 없습니다. 번호를 확인해 주세요."
+
+
+def not_approved_here(number: int) -> str:
+    return f"승인 요청 {number}번은 그 요청의 스레드나 mindo 와의 1:1 대화에서 답해 주세요."
+
+
+def nothing_to_approve() -> str:
+    return "승인을 기다리는 일이 없습니다."
+
+
+def approve_by_number(numbers: list[int]) -> str:
+    which = ", ".join(f"'{APPROVE} {number}'" for number in numbers[:5])
+    return f"어느 요청인지 분명하도록 번호를 함께 적어 주세요(예: {which})."
+
+
+def not_asked_yet() -> str:
+    return (
+        "그 답을 쓸 때는 승인 요청이 아직 나가지 않았습니다. 요청을 읽은 뒤에 거기 적힌"
+        " 번호와 함께 다시 답해 주세요."
+    )
+
+
+def not_to_the_letter(numbers: list[int]) -> str:
+    return f"승인 답으로 보지 않았습니다. {approve_by_number(numbers)}"
+
+
+def waits_for_approval(number: int | None) -> str:
+    if number is None:
+        return (
+            "승인 요청을 보내고 있습니다. 이 글은 답으로 보지 않았습니다. 남긴 글은 그 뒤에"
+            " 함께 보겠습니다. 그만두려면 '멈춰'라고 적어 주세요."
+        )
+    return (
+        f"승인 요청 {number}번의 답을 기다리고 있습니다. 승인자가 '{APPROVE} {number}' 또는"
+        f" '{DENY} {number}'이라고만 적어야 정해지며, 이 글은 답으로 보지 않았습니다."
+        " 남긴 글은 그 뒤에 함께 보겠습니다. 그만두려면 '멈춰'라고 적어 주세요."
+    )

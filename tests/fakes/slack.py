@@ -13,7 +13,7 @@ BOT, APP = "xoxb-Zq9Kx7Lm2Pw4Rt6Yb8Nc1Vd3", "xapp-1-Hf5Jg0SaQeUiZq9Kx7Lm2Pw4"
 TICKET = "ticket-Rt6Yb8Nc1Vd3Hf5J"
 SCOPES = (
     "app_mentions:read,channels:history,chat:write,files:read,files:write,groups:history,"
-    "im:history,im:read,reactions:write,users:read"
+    "im:history,im:read,im:write,reactions:write,users:read"
 )
 
 
@@ -164,6 +164,15 @@ class Slack:
             "messages": found[start : start + size],
             "response_metadata": {"next_cursor": following},
         }
+
+    def _conversations_open(self, given: dict[str, str]) -> dict[str, Any]:
+        if "im:write" not in self.scopes:
+            return {"error": "missing_scope", "needed": "im:write"}
+        if given["users"] not in self.users:
+            return {"error": "user_not_found"}
+        channel = self.direct.setdefault(given["users"], f"D{given['users']}")
+        self.messages.setdefault(channel, [])
+        return {"channel": {"id": channel}}
 
     def _conversations_list(self, given: dict[str, str]) -> dict[str, Any]:
         assert given["types"] == "im"

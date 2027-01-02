@@ -10,7 +10,7 @@ from mindo.config.model import Messenger
 from mindo.redact import Redactor
 from mindo.store import storable
 
-_LONGEST_BODY = 40_000
+LONGEST_BODY = 40_000
 
 
 async def register(
@@ -75,13 +75,15 @@ async def put(
     thread: str | None = None,
     task: int | None = None,
     files: Sequence[str] = (),
+    approval: int | None = None,
 ) -> int:
-    """Add a message to those that wait to be sent; gives its number."""
-    shown = storable(redactor.head(body, _LONGEST_BODY))
+    """Add a message to those that wait to be sent; gives its number. approval is the one it
+    asks for."""
+    shown = storable(redactor.head(body, LONGEST_BODY))
     found = await connection.execute(
-        "INSERT INTO outbox (task_id, conversation_id, thread_ref, body, files, client_tag)"
-        " VALUES (%s, %s, %s, %s, %s::jsonb, %s) RETURNING id",
-        (task, conversation, thread, shown, json.dumps(list(files)), uuid.uuid4().hex),
+        "INSERT INTO outbox (task_id, conversation_id, thread_ref, body, files, client_tag,"
+        " approval_id) VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s) RETURNING id",
+        (task, conversation, thread, shown, json.dumps(list(files)), uuid.uuid4().hex, approval),
     )
     (number,) = await found.fetchone() or (0,)
     return int(number)

@@ -238,7 +238,7 @@ async def test_ac_006_2_permissions_that_are_missing_are_named(there: FakeSlack)
 
     assert amiss == [
         "bot_token: missing permissions: app_mentions:read, files:read, files:write,"
-        " im:read, reactions:write",
+        " im:read, im:write, reactions:write",
         "app_token: missing permissions: connections:write",
         "conversation C404: channel_not_found",
     ]

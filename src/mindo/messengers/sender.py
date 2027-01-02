@@ -70,6 +70,8 @@ class Sender:
                 "SELECT * FROM (SELECT DISTINCT ON (o.conversation_id) o.id, c.messenger,"
                 " coalesce(c.external_id, c.screen_name), o.thread_ref, o.body, o.files,"
                 " o.client_tag, o.progress, o.attempts,"
+                " (SELECT number FROM approvals a WHERE a.id = o.approval_id"
+                " AND a.status = 'pending') AS approval,"
                 " coalesce(o.not_before <= now(), true) AS due"
                 " FROM outbox o JOIN conversations c ON c.id = o.conversation_id"
                 " WHERE o.status = 'pending' ORDER BY o.conversation_id, o.id) AS first"
@@ -96,7 +98,7 @@ class Sender:
             adapter = self._adapter(name)
             if adapter is None:
                 break
-            sent += await self._send(adapter, *row[:1], *row[2:9])
+            sent += await self._send(adapter, *row[:1], *row[2:10])
         return sent
 
     async def _send(
@@ -110,6 +112,7 @@ class Sender:
         tag: str,
         done: dict[str, Any],
         attempts: int,
+        approval: int | None,
     ) -> int:
         async def write(what: str, *values: Any) -> None:
             async with self._store.transaction() as connection:
@@ -122,11 +125,15 @@ class Sender:
             await write("intent_at = coalesce(intent_at, now()), progress = %s", Jsonb(now))
 
         later = "not_before = now() + make_interval(secs => %s)"
+        progress = Progress(done, save)
         try:
             outgoing = [Outgoing(Path(one), self._redactor.text(Path(one).name)) for one in files]
-            sent = await adapter.send(
-                conversation, thread, body, outgoing, tag, Progress(done, save)
-            )
+            if approval is None:
+                sent = await adapter.send(conversation, thread, body, outgoing, tag, progress)
+            else:
+                sent = await adapter.request_approval(
+                    conversation, thread, body, approval, tag, progress
+                )
         except Busy as error:
             _LOG.info("message %s waits: %s", number, error)
             await write(f"{later}, error = %s", error.seconds, str(error))
@@ -152,8 +159,9 @@ class Sender:
             await write("status = 'failed', attempts = attempts + 1, error = %s", words)
             return 1  # the next one of this conversation can go
         await write(
-            "status = 'sent', sent_at = now(), attempts = attempts + 1, external_id = %s,"
-            " error = NULL",
+            "status = 'sent', sent_at = now(), sent_there = %s, attempts = attempts + 1,"
+            " external_id = %s, error = NULL",
+            adapter.written_at(str(progress.done.get("last") or sent)),
             sent,
         )
         return 1

@@ -128,6 +128,30 @@ class Adapter(Protocol):
         without those there is none with."""
         ...
 
+    def written_at(self, message: str) -> datetime:
+        """When a message that was just sent got there, by the clock that dates those of
+        people."""
+        ...
+
+    async def open_direct(self, user: str) -> str:
+        """Begin the conversation of mindo and this user alone, where there is none yet; gives
+        its ID. Raises Busy, NotDone or Refused."""
+        ...
+
+    async def request_approval(
+        self,
+        conversation: str,
+        thread: str | None,
+        body: str,
+        number: int,
+        client_tag: str,
+        progress: Progress,
+    ) -> str:
+        """Send a message that asks for an approval, with something to press for yes and for
+        no where the messenger has that. Pressing it comes as a message of whoever did, which
+        says in the agreed words what was chosen. Otherwise the same as send()."""
+        ...
+
     async def send(
         self,
         conversation: str,

@@ -7,16 +7,17 @@ alone: the work goes on from the journal and the row of the task, whoever does i
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 
-from mindo import messages, progress
+from mindo import approvals, messages, progress
 from mindo.config.model import Limits
-from mindo.journal import Journal, NeedsApproval, Steered, result_numbers
+from mindo.journal import Approved, Journal, NeedsApproval, Steered, result_numbers
 from mindo.llm import LlmClient, LlmRejected, LlmUnavailable, Message, Reply, ToolSpec
 from mindo.llm.calls import reply_problem
 from mindo.messengers import outbox
@@ -27,6 +28,7 @@ from mindo.sandbox import Workspace, Workspaces
 from mindo.store import Event, Store, StoreError, storable
 from mindo.tasks import TaskStatus
 from mindo.tools import Registry, Tool
+from mindo.tools.outside import ACCESS
 from mindo.words import is_answer_to_approval
 
 _LOG = logging.getLogger(__name__)
@@ -45,6 +47,30 @@ _NO_PLAN = (
 _NOT_SEEN = (
     "This was not checked: you name a result that came of this same reply, and have not seen"
     " it yet. Look at it, and call finish when it does show what you say."
+)
+_NOBODY_APPROVES = (
+    "This needs an approval, and there is nobody here who could give it. Find a way without it,"
+    " or call give_up and say what is needed."
+)
+_TOO_LONG_TO_APPROVE = (
+    "This needs an approval, and its arguments are too long for an approver to read. Do it in"
+    " smaller steps."
+)
+_DENIED = (
+    "An approver has said no: it was not done. Do not try to get the same done in another way."
+    " Go on without it, or call give_up and say so."
+)
+_EXPIRED = (
+    "Nobody has answered whether this is approved: it was not done. Go on without it, or call"
+    " give_up and say so."
+)
+_ASKED_BEFORE = (
+    "This very call was not approved before. It is not asked for again unless somebody of the"
+    " people writes that it should be."
+)
+_CHANGED = (
+    "This is not what was approved any more: it was not done. Make the call again if it is"
+    " still needed, and it is asked for anew."
 )
 _USE_A_TOOL = "Nobody sees what you write here. Go on with a tool: finish when it is done."
 _SHORT = {"type": "string", "pattern": r"\S", "maxLength": 300}  # with something in it
@@ -156,8 +182,14 @@ class _Standing:
 class TaskContext:
     """What a tool gets to know of the task a call belongs to."""
 
-    def __init__(self, task: int, open_workspace: Callable[[], Awaitable[Workspace]]) -> None:
+    def __init__(
+        self,
+        task: int,
+        open_workspace: Callable[[], Awaitable[Workspace]],
+        transaction: Callable[[], AbstractAsyncContextManager[psycopg.AsyncConnection]],
+    ) -> None:
         self.task = task
+        self.transaction = transaction
         self._open = open_workspace
         self._workspace: Workspace | None = None
         self._one = asyncio.Lock()
@@ -213,6 +245,10 @@ def fitted(said: Sequence[Message], longest: int) -> list[Message]:
     return shown
 
 
+class _NowhereToAsk(Exception):
+    """There is no conversation in which an approver could be asked."""
+
+
 class _Work:
     """The work on one task, for as long as this worker has it."""
 
@@ -222,7 +258,7 @@ class _Work:
         self._standing: _Standing
         self._longest = _LONGEST_CONVERSATION
         self._wait = agent.first_wait
-        self.context = TaskContext(lease.task, self._open)
+        self.context = TaskContext(lease.task, self._open, lease.transaction)
         self._journal = Journal(
             lease,
             agent.registry,
@@ -276,17 +312,93 @@ class _Work:
             await self._look()
             if self._standing.stop:
                 raise Stopped
-            came = await self._journal.go_on()
+            await self._journal.read()
+            approved = await self._look_at_approval()
+            if approved == "waits":
+                await self._lease.move(TaskStatus.WAITING_APPROVAL)
+                return
+            came = await self._journal.go_on(approved)
             if came in ("asked", "over"):
                 return
             if isinstance(came, NeedsApproval):
-                await self._journal.refuse(came.call, "No approval can be asked for here yet.")
+                if approved and (approved.reply, approved.call) == (came.reply, came.call.id):
+                    await self._journal.refuse(came.call, _CHANGED)
+                elif await self._ask_approval(came):
+                    return
             elif await self._is_idle() or await self._is_at_limit():
                 return
             else:
                 reply = await self._journal.unless_stopped(self._next())
                 if reply is not None:
                     await self._journal.replied(reply)
+
+    async def _look_at_approval(self) -> Approved | Literal["waits"] | None:
+        """What has become of the approval that was asked for last. One that was not given
+        is told to the LLM before anything else: the call does not run any more, whatever
+        the rules have come to be since."""
+        async with self._agent.store.transaction() as connection:
+            last = await approvals.last_of(connection, self._lease.task)
+        call = None if last is None else self._journal.open_call(last.reply, last.call)
+        if last is None or call is None or self._journal.begun(call.id):
+            return None
+        if last.status == "pending":
+            return "waits"
+        if last.status == "approved":
+            return Approved(last.reply, last.call, last.fingerprint, last.id)
+        await self._journal.refuse(call, _DENIED if last.status == "denied" else _EXPIRED)
+        return None
+
+    async def _ask_approval(self, needed: NeedsApproval) -> bool:
+        """Ask the approvers whether a call may run. Gives whether the task waits for that."""
+        outcome, call = needed.outcome, needed.call
+        why = ""
+        if not self._agent.approvers:
+            why = _NOBODY_APPROVES
+        elif len(approvals.what_is_read(outcome)) > approvals.LONGEST_WHAT:
+            why = _TOO_LONG_TO_APPROVE
+        else:
+            async with self._agent.store.transaction() as connection:
+                if await approvals.was_refused(
+                    connection, self._lease.task, outcome.fingerprint or ""
+                ):
+                    why = _ASKED_BEFORE
+        if why:
+            await self._journal.refuse(call, why)
+            return False
+        reasons = outcome.why or await self._reasons(needed.reply)
+
+        async def ask(connection: psycopg.AsyncConnection) -> None:
+            number = await approvals.ask_in(
+                connection,
+                self._agent.redactor,
+                self._lease.task,
+                needed.reply,
+                call.id,
+                call.name,
+                outcome,
+                reasons,
+                approvers=self._agent.approvers,
+                hours=self._agent.limits.approval_hours,
+                external=call.name == ACCESS,
+            )
+            if number is None:
+                raise _NowhereToAsk
+
+        try:
+            return await self._journal.wait_for_approval(needed, ask)
+        except _NowhereToAsk:
+            await self._journal.refuse(call, _NOBODY_APPROVES)
+            return False
+
+    async def _reasons(self, reply: int) -> str:
+        """Why the LLM wants what it asks for, in its words: what it wrote beside the call,
+        or else what it is at."""
+        for event in await self._journal.read():
+            if event.id == reply and event.payload["text"].strip():
+                return str(event.payload["text"])
+        plan = self._standing.plan or {}
+        doing = [one["text"] for one in plan.get("steps", []) if one["state"] == "doing"]
+        return " / ".join([str(plan.get("goal", "")), *doing])
 
     async def stop(self) -> None:
         """Somebody wants it to stop: call the task off, and say what was done of it."""
@@ -578,8 +690,11 @@ class Agent:
         pause: float = 1.0,
         first_wait: float = 5.0,
         look_out: float = 2.0,
+        approvers: Collection[str] = (),
     ) -> None:
-        """The tools in STEERING have to be in the registry."""
+        """The tools in STEERING have to be in the registry. approvers are the names of the
+        people who may approve."""
+        self.approvers = tuple(approvers)
         self.store = store
         self.registry = registry
         self.redactor = redactor

@@ -79,6 +79,9 @@ class Tool:
     # something: what that is stays with mindo, where it can be looked at. A call that only
     # reads may always be.
     interruptible: bool = False
+    # The argument in which the LLM says why. It is no part of what is approved, and is shown
+    # as the words of the LLM.
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,7 @@ class Outcome:
     content: str
     fingerprint: str | None = None
     what: str | None = None
+    why: str | None = None  # in the words of the LLM
     reversible: Reversible | None = None
     worked: bool = False  # whether the tool ran, and got done what it was called for
     maybe_done: bool = False  # whether it may have changed something though it did not work

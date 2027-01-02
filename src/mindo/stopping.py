@@ -5,7 +5,7 @@ from collections.abc import Collection
 
 import psycopg
 
-from mindo import messages, progress
+from mindo import approvals, messages, progress
 from mindo.messengers import outbox
 from mindo.redact import Redactor
 from mindo.store import Store
@@ -40,6 +40,7 @@ async def stop_in(
         " stop_requested_by = %s, updated_at = clock_timestamp() WHERE id = %s",
         (str(TaskStatus.CANCELLED), by, task),
     )
+    await approvals.withdraw_in(connection, task, by)
     await store.record_in(connection, task, "stopped", by, {"was": str(status)})
     return messages.stopped(await progress.so_far(connection, task))
 

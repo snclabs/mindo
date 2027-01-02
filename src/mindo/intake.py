@@ -8,10 +8,10 @@ from typing import Any
 
 import psycopg
 
-from mindo import messages
+from mindo import approvals, messages
 from mindo.config import Config
 from mindo.config.model import Person
-from mindo.messengers import Adapter, Incoming, Refused, outbox
+from mindo.messengers import Adapter, Busy, Incoming, NotDone, Refused, outbox
 from mindo.redact import Redactor
 from mindo.store import Store, storable
 from mindo.tasks import UNFINISHED
@@ -120,10 +120,30 @@ class Intake:
         except Refused as error:
             await self._unreadable(messenger, "direct messages", error)
             return False
+        for person in self._config.people:
+            # An approver is asked there, also one who has never written to mindo.
+            user = person.ids.get(messenger)
+            if user is None or "approver" not in person.roles or user in direct:
+                continue
+            try:
+                direct[user] = await adapter.open_direct(user)
+            except (Refused, NotDone, Busy) as error:
+                _LOG.warning("approver %s cannot be asked alone: %s", person.name, error)
         async with self._store.transaction() as connection:
-            for conversation in direct.values():
-                await self._conversation(connection, messenger, conversation, "dm")
+            for user, conversation in direct.items():
+                number, _ = await self._conversation(connection, messenger, conversation, "dm")
+                one = self._config.person_at(messenger, user)
+                if one is not None:
+                    await self._is_with(connection, number, one)
         return True
+
+    async def _is_with(
+        self, connection: psycopg.AsyncConnection, number: int, person: Person
+    ) -> None:
+        await connection.execute(
+            "UPDATE conversations SET person = %s WHERE id = %s AND person IS DISTINCT FROM %s",
+            (person.name, number, person.name),
+        )
 
     async def _unreadable(self, messenger: str, what: str, error: Refused) -> None:
         _LOG.error("%s of messenger %s cannot be read: %s", what, messenger, error)
@@ -201,6 +221,8 @@ class Intake:
         number, watched = await self._conversation(
             connection, messenger, message.conversation, kind
         )
+        if message.direct and person is not None:
+            await self._is_with(connection, number, person)
         # Hidden before anything is made of it, and before it is shortened.
         body = storable(self._redactor.head(message.body, LONGEST_BODY + 1))
         new = await self._is_new(connection, number, message, person, body)
@@ -212,8 +234,12 @@ class Intake:
                 await self._not_registered(connection, number, message)
             return
         if person is None:
-            if message.mentions_mindo or message.direct:
-                await self._stranger(connection, number, message)
+            thread = message.thread or str(message.message)
+            if await approvals.is_about_one(connection, number, thread, message.sent_at, body):
+                text = messages.no_right_to_approve()
+                await self._stranger(connection, number, message, text)
+            elif message.mentions_mindo or message.direct:
+                await self._stranger(connection, number, message, messages.no_right())
             return
         await self._keep(connection, number, message, person, body)
 
@@ -271,11 +297,10 @@ class Intake:
         )
 
     async def _stranger(
-        self, connection: psycopg.AsyncConnection, number: int, message: Incoming
+        self, connection: psycopg.AsyncConnection, number: int, message: Incoming, text: str
     ) -> None:
         """Say that this person has no right to ask, and note who it was; not what."""
         thread = message.thread or message.message
-        text = messages.no_right()
         await outbox.put(connection, self._redactor, number, text, thread=thread)
         detail = {"message": message.message}
         await self._store.audit_in(

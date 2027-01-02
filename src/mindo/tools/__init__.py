@@ -10,7 +10,7 @@ from mindo.tools.base import (
     Tool,
     Unsuccessful,
 )
-from mindo.tools.policy import decide, describe, fingerprint, registered_class
+from mindo.tools.policy import decide, describe, fingerprint, plainly, registered_class
 from mindo.tools.registry import CannotLook, Registry
 
 __all__ = [
@@ -27,5 +27,6 @@ __all__ = [
     "decide",
     "describe",
     "fingerprint",
+    "plainly",
     "registered_class",
 ]
