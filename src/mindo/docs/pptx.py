@@ -24,7 +24,7 @@ from mindo.docs.measure import (
     load_fonts,
     measured,
 )
-from mindo.docs.spec import Broken, Document, Section
+from mindo.docs.spec import Broken, Document, Section, Table, shown
 
 _FONT = "Malgun Gothic"  # which is there with every Korean Windows, and replaced elsewhere
 # All in points. The font of whoever opens it may be a little wider than the one measured.
@@ -225,7 +225,8 @@ def _laid_out(table: Measured) -> tuple[float, list[float]]:
     )
 
 
-def _table_slides(deck: _Deck, heading: str, table: Measured) -> Iterator[Any]:
+def _table_slides(deck: _Deck, heading: str, given: Table) -> Iterator[Any]:
+    table = measured(given)
     if len(table.cells) - 1 > _MOST_ROWS:
         raise Broken(f"a pptx file takes {_MOST_ROWS} rows at most: use xlsx or csv")
     size, widths = _laid_out(table)
@@ -235,22 +236,23 @@ def _table_slides(deck: _Deck, heading: str, table: Measured) -> Iterator[Any]:
         lines = max(lines_in(text, name, room) for (text, _), room in zip(row, rooms, strict=True))
         return lines * size * _LEADING + 2 * _GAP_DOWN
 
-    head = table.cells[0]
-    top = high(head, BOLD)
-    pages: list[list[tuple[list[tuple[str, float]], float]]] = [[]]
+    # What is measured was made ready for that; what is written is what was given.
+    head = given.columns
+    top = high(table.cells[0], BOLD)
+    pages: list[list[tuple[list[Any], float]]] = [[]]
     left = _LOW - top
-    for row in table.cells[1:]:
+    for words, row in zip(given.rows, table.cells[1:], strict=True):
         needs = high(row, PLAIN)
         if needs > _LOW - top:
             raise Broken("a cell of a table is higher than a slide: put its text into a paragraph")
         if needs > left:
             pages.append([])
             left = _LOW - top
-        pages[-1].append((row, needs))
+        pages[-1].append((list(words), needs))
         left -= needs
     for page in pages:
         slide = deck.titled(5, heading)
-        rows = [(head, top), *page]
+        rows = [(list[Any](head), top), *page]
         total = sum(needs for _, needs in rows)
         shape = slide.shapes.add_table(
             len(rows), len(widths), Pt(_LEFT), Pt(_TOP), Pt(sum(widths)), Pt(total)
@@ -261,13 +263,13 @@ def _table_slides(deck: _Deck, heading: str, table: Measured) -> Iterator[Any]:
             column.width = Pt(width)
         for place, (row, needs) in enumerate(rows):
             drawn.rows[place].height = Pt(needs)
-            for number, (text, _) in enumerate(row):
+            for number, one in enumerate(row):
                 cell = drawn.cell(place, number)
                 cell.margin_left = cell.margin_right = Pt(_GAP)
                 cell.margin_top = cell.margin_bottom = Pt(_GAP_DOWN)
                 cell.fill.solid()
                 cell.fill.fore_color.rgb = _FILLS[place > 0]
-                _write(cell.text_frame.paragraphs[0], text, size, bold=place == 0)
+                _write(cell.text_frame.paragraphs[0], shown(one), size, bold=place == 0)
         yield slide
 
 
@@ -277,7 +279,7 @@ def _slides(deck: _Deck, section: Section) -> Iterator[Any]:
     if items or section.table is None:
         yield from _text_slides(deck, section.heading, items)
     if section.table is not None:
-        yield from _table_slides(deck, section.heading, measured(section.table))
+        yield from _table_slides(deck, section.heading, section.table)
 
 
 def make_pptx(document: Document) -> bytes:

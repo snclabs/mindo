@@ -415,3 +415,43 @@ def test_ac_010_2_narrow_columns_have_room_for_their_lines() -> None:
     made = make("pptx", read({"sections": [{"heading": "좁은 표", "table": table}]}))
     assert made.amiss == ()
     fits(made.content)
+
+
+@pytest.mark.ac("AC-010-2")
+def test_ac_010_2_pictures_in_cells_are_wider_than_letters() -> None:
+    """They come from another font, in which they are up to one and a half squares wide."""
+    table = {"columns": ["가게", "평점"], "rows": [["가", chr(0x2B50) * 5]] * 10}
+    made = make("pptx", read({"sections": [{"table": table}]}))
+    (slide,) = slides(made.content)
+    (drawn_table,) = [one.table for one in slide.shapes if one.has_table]
+    size = drawn_table.cell(1, 1).text_frame.paragraphs[0].runs[0].font.size
+    assert drawn_table.columns[1].width >= size * 1.4 * 5
+
+
+@pytest.mark.ac("AC-010-2")
+def test_ac_010_2_cells_keep_the_signs_they_were_given() -> None:
+    words_of = (
+        f"가{chr(0x3000)}나{chr(0xA0)}다 {chr(0x1F468)}{chr(0x200D)}{chr(0x1F469)} ❤{chr(0xFE0F)}"
+    )
+    table = {"columns": ["칸"], "rows": [[words_of]]}
+    made = make("pptx", read({"sections": [{"table": table}]}))
+    assert words(slides(made.content)[0])[1] == words_of
+
+
+@pytest.mark.ac("AC-010-2")
+@pytest.mark.parametrize("length", [5, 120, 400])
+def test_ac_010_2_cover_has_room_for_its_title(length: int) -> None:
+    made = make("pptx", read({"title": "제목이 깁니다 " * (length // 8 + 1), "sections": []}))
+    fits(made.content)
+
+
+@pytest.mark.ac("AC-010-2")
+def test_ac_010_2_tables_have_lines_and_small_letters_where_that_helps() -> None:
+    columns = ["구분", *[f"{month}월" for month in range(1, 13)], "합계"]
+    rows = [[f"지점{n}", *["12,345,678"] * 13] for n in range(4)]
+    made = make("pptx", read({"sections": [{"table": {"columns": columns, "rows": rows}}]}))
+    fits(made.content)
+    with zipfile.ZipFile(io.BytesIO(made.content)) as parts:
+        page = parts.read("ppt/slides/slide1.xml").decode()
+    assert "{5940675A-B579-460E-94D1-54222C63F5DA}" in page  # the plain grid of PowerPoint
+    assert 'sz="900"' in page

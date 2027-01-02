@@ -17,6 +17,7 @@ PLAIN, BOLD = "NotoSansKR-Regular", "NotoSansKR-Bold"
 # A word with a figure in it is a number, a date, a code: broken in two it would be read as
 # another one. Longer ones have to be broken somewhere.
 LONGEST_PIECE = 24
+_WIDER = 0.45  # than the whole square that is reckoned for it
 _LINE = chr(10)
 _fonts = threading.Lock()
 
@@ -53,8 +54,15 @@ def must_be_whole(word: str) -> bool:
 
 
 def width_of(text: str, name: str) -> float:
-    """How wide the longest line of a text is, in a font of one point."""
-    return max(float(pdfmetrics.stringWidth(line, name, 1)) for line in text.split(_LINE))
+    """How wide the longest line of a text is, in a font of one point. A sign that this font
+    does not have, as a picture of a face, comes from another one, where it is wider."""
+    there = pdfmetrics.getFont(name).face.charToGlyph
+
+    def wide(line: str) -> float:
+        others = 0 if line.isascii() else sum(ord(char) not in there for char in line)
+        return float(pdfmetrics.stringWidth(line, name, 1)) + others * _WIDER
+
+    return max(map(wide, text.split(_LINE)))
 
 
 @dataclass(frozen=True)
