@@ -455,3 +455,9 @@ def test_ac_010_2_tables_have_lines_and_small_letters_where_that_helps() -> None
         page = parts.read("ppt/slides/slide1.xml").decode()
     assert "{5940675A-B579-460E-94D1-54222C63F5DA}" in page  # the plain grid of PowerPoint
     assert 'sz="900"' in page
+
+
+@pytest.mark.ac("AC-010-2")
+def test_ac_010_2_picture_of_the_template_is_not_shown_for_the_file() -> None:
+    with zipfile.ZipFile(io.BytesIO(make("pptx", read(REPORT)).content)) as parts:
+        assert not [one for one in parts.namelist() if "thumbnail" in one]

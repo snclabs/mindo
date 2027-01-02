@@ -43,6 +43,8 @@ _ALSO = {
     "word": "docx",
     "워드": "docx",
     "한글": "hwp",
+    "아래한글": "hwp",
+    "아래아한글": "hwp",
 }
 # What does best in place of a kind that cannot be made.
 _INSTEAD = {
@@ -64,7 +66,9 @@ _INSTEAD = {
 
 def kind_of(wanted: str) -> str:
     """The kind that is meant, however it is written; it may be one that cannot be made."""
-    name = wanted.strip().lower().lstrip(".").removesuffix("파일").removesuffix("file").strip()
+    name = wanted.strip().lower().lstrip(".").removeprefix("ms ").removeprefix("microsoft ")
+    for one in ("파일", "문서", "file", "document"):
+        name = name.removesuffix(one).strip() or name
     return _ALSO.get(name, name)
 
 

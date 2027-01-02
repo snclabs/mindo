@@ -110,6 +110,9 @@ def _largest(heading: str, sizes: tuple[float, ...], high: float) -> float:
 class _Deck:
     def __init__(self, title: str) -> None:
         self._file = Presentation()
+        package = self._file.part.package
+        for key in [one.rId for one in package._rels.values() if "thumbnail" in one.reltype]:
+            package._rels.pop(key)  # the picture of the template, which is not one of this file
         about, now = self._file.core_properties, datetime.now(UTC).replace(tzinfo=None)
         about.title = title[:_LONGEST_PROPERTY]
         about.author = about.last_modified_by = "mindo"

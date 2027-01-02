@@ -120,7 +120,7 @@ def test_ac_010_4_tables_do_not_become_one_and_have_their_head_on_every_page() -
 @pytest.mark.ac("AC-010-4")
 @pytest.mark.parametrize(
     "count,cell,lying",
-    [(3, "1,234,567원", False), (5, "홍길동(010-1234-5678)", True), (12, "123,456원", True)],
+    [(3, "1,234,567원", False), (5, "홍길동(010-1234-5678)", True), (9, "123,456원", True)],
 )
 def test_ac_010_4_tables_are_on_the_page_and_break_no_number(
     count: int, cell: str, lying: bool
@@ -139,8 +139,87 @@ def test_ac_010_4_tables_are_on_the_page_and_break_no_number(
     for row, name in ((drawn.rows[0], BOLD), (drawn.rows[1], PLAIN)):
         for one, width in zip(row.cells, widths, strict=True):
             size = one.paragraphs[0].style.font.size.pt
-            assert size >= 7.5
+            assert size == 9.5
             assert width_of(one.text, name) * size <= width - 10
+
+
+@pytest.mark.ac("AC-010-4")
+def test_ac_010_4_tables_of_one_file_have_letters_that_suit_the_widest() -> None:
+    small = {"table": {"columns": ["a"], "rows": [["가"]]}}
+    wide = {"table": {"columns": ["금액"] * 12, "rows": [["12,345,678원"] * 12]}}
+    made = make("docx", read({"sections": [small, wide, small]}))
+    found = book(made.content)
+    load_fonts()
+    for drawn in found.tables:
+        widths = [int(one.get(qn("w:w"))) / 20 for one in drawn._tbl.tblGrid]
+        for cell, width in zip(drawn.rows[1].cells, widths, strict=True):
+            style = cell.paragraphs[0].style
+            assert width_of(cell.text, PLAIN) * style.font.size.pt * 1.1 <= width - 10
+            assert int(cell._tc.tcPr.find(qn("w:tcW")).get(qn("w:w"))) / 20 == width
+
+
+@pytest.mark.ac("AC-010-4")
+def test_ac_010_4_wide_table_lets_go_of_words_before_numbers() -> None:
+    """Words may be broken where that is the only way; numbers never are."""
+    columns = ["번호", *["설명"] * 9]
+    rows = [["010-1234-5678", *["아주긴한낱말이라서한줄에다들어가지않는말"] * 9]]
+    made = make("docx", read(table(columns, rows)))
+    assert made.amiss == ()
+    (drawn,) = book(made.content).tables
+    load_fonts()
+    cell = drawn.rows[1].cells[0]
+    size = cell.paragraphs[0].style.font.size.pt
+    first = int(drawn._tbl.tblGrid[0].get(qn("w:w"))) / 20
+    assert width_of(cell.text, PLAIN) * size <= first - 10
+
+
+@pytest.mark.ac("AC-010-4")
+def test_ac_010_4_words_stay_whole_where_there_is_room() -> None:
+    name = "주문번호확인서류모음집입니다"
+    made = make("docx", read(table(["이름", *["설명"] * 4], [[name, *["가 나 다 " * 50] * 4]])))
+    (drawn,) = book(made.content).tables
+    load_fonts()
+    first = int(drawn._tbl.tblGrid[0].get(qn("w:w"))) / 20
+    assert width_of(name, PLAIN) * 9.5 <= first - 10
+
+
+@pytest.mark.ac("AC-010-4")
+def test_ac_010_4_tables_look_like_tables() -> None:
+    made = make("docx", read(table(["머리", "b"], [["가", 1], ["긴 글 " * 200, 2]])))
+    found = book(made.content)
+    (drawn,) = found.tables
+    assert drawn.style.name == "Table Grid"  # which has lines
+    shades = [
+        cell._tc.tcPr.find(qn("w:shd")) is not None for row in drawn.rows for cell in row.cells
+    ]
+    assert shades == [True, True, False, False, False, False]
+    head, text = (found.styles[name] for name in ("TableHead", "TableText"))
+    assert (head.font.bold, text.font.bold) == (True, False)
+    for style in (head, text):
+        # In this order: Word does not open a file in which they stand otherwise.
+        names = [one.tag.partition("}")[2] for one in style.element.pPr]
+        assert names == ["autoSpaceDE", "autoSpaceDN", "spacing"]
+        assert [one.get(qn("w:val")) for one in style.element.pPr[:2]] == ["0", "0"]
+    whole = [row._tr.find(f".//{qn('w:cantSplit')}") is not None for row in drawn.rows]
+    assert whole == [True, True, False]
+
+
+@pytest.mark.ac("AC-010-4")
+def test_ac_010_4_headings_stay_with_what_follows_and_it_is_korean() -> None:
+    styles = book(make("docx", read(REPORT)).content).styles
+    assert all(styles[one].paragraph_format.keep_with_next for one in ("Title", "Heading 1"))
+    (language,) = styles.element.find(qn("w:docDefaults")).iter(qn("w:lang"))
+    assert language.get(qn("w:eastAsia")) == "ko-KR"
+
+
+@pytest.mark.ac("AC-010-5")
+def test_ac_010_5_style_that_is_not_there_is_found() -> None:
+    file = book(make("docx", read(REPORT)).content)
+    file.paragraphs[0]._p.pPr.find(qn("w:pStyle")).set(qn("w:val"), "Nowhere")
+    out = io.BytesIO()
+    file.save(out)
+    with pytest.raises(ValueError, match="no style Nowhere"):
+        MAKERS["docx"].open(out.getvalue())
 
 
 @pytest.mark.ac("AC-010-4")

@@ -22,6 +22,7 @@ _MARGIN = 20 * 72 / 25.4
 _GAP = 5.0  # between the words of a cell and its edge
 _NARROWEST = 36.0
 _SLACK = 1.12  # the font of whoever opens it may be wider than the one that is measured
+_LONG_CELL = 400  # signs; a row with one of those may go on on the next page
 _MOST_ROWS = 10_000
 _SIZES = (9.5, 8.5, 7.5)  # of the words in a table, as many columns ask for
 _LONGEST_PROPERTY = 255
@@ -140,7 +141,8 @@ def _table(body: Any, given: Table, size: float, widths: list[float]) -> None:
     for number, cells in enumerate([list[Any](given.columns), *given.rows]):
         row = _put(table, "tr")
         kept = _put(row, "trPr")
-        _put(kept, "cantSplit")
+        if max(len(shown(one)) for one in cells) < _LONG_CELL:
+            _put(kept, "cantSplit")
         if number == 0:
             _put(kept, "tblHeader")  # it is there on every page again
         for one, width in zip(cells, widths, strict=True):
@@ -160,6 +162,11 @@ def _add_cell_styles(book: Any, size: float) -> None:
         style.base_style = book.styles["Normal"]
         style.font.size, style.font.bold = Pt(size), bold
         style.paragraph_format.space_after = Pt(0)
+        # Word puts gaps between Korean and other signs by itself, which nobody has measured.
+        gaps = [etree.Element(qn(f"w:autoSpace{kind}")) for kind in ("DE", "DN")]
+        for one in gaps:
+            one.set(qn("w:val"), "0")
+            style.element.pPr.find(qn("w:spacing")).addprevious(one)
 
 
 def _number_pages(section: Any) -> None:
@@ -239,6 +246,10 @@ def _said(paragraph: Any) -> Iterator[str]:
 
 def open_docx(content: bytes) -> Seen:
     """How many pages it has only Word knows; there is one as soon as anything is in it."""
-    body = open_document(io.BytesIO(content)).element.body
+    book = open_document(io.BytesIO(content))
+    body, there = book.element.body, {one.style_id for one in book.styles}
+    for one in body.iter(qn("w:pStyle"), qn("w:tblStyle")):
+        if one.get(qn("w:val")) not in there:
+            raise ValueError(f"there is no style {one.get(qn('w:val'))}")
     said = ["".join(_said(one)) for one in body.iter(qn("w:p"))]
     return Seen(int(any(map(str.strip, said))), _LINE.join(said))
